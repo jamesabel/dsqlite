@@ -11,6 +11,9 @@ import uuid
 from collections.abc import Iterator
 
 os.environ.setdefault("AWSIMPLE_USE_MOTO_MOCK", "1")
+if os.environ["AWSIMPLE_USE_MOTO_MOCK"] == "1":
+    # A machine with no AWS configuration (CI) has no region, which creating a bucket needs even when mocked.
+    os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
 
 import pytest
 from awsimple import AWSAccess, S3Access, is_mock

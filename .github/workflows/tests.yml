@@ -1,0 +1,43 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint:
+    # Pinned to the current LTS image rather than ubuntu-latest, so the OS changes only when these lines do.
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          python-version: "3.15"
+          enable-cache: true
+      - run: uv sync --locked --no-build
+      - run: uv run ruff check src test_dsqlite example
+      - run: uv run ruff format --check src test_dsqlite example
+      - run: uv run mypy
+
+  test:
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # Policy: test on the minimum supported version, the latest stable release and the
+        # upcoming pre-release. Update when a new Python is released or a pre-release appears.
+        # The 3.16 pre-release is not here yet: as of 2026-12-02 the test dependency moto needs
+        # pyyaml, which has no 3.16 wheel (and, on Windows, docker's pywin32, which has neither a
+        # wheel nor a source distribution). Add "3.16" once `uv sync --no-build --python 3.16` succeeds.
+        python-version: ["3.12", "3.15"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+      # Wheels only: nothing is built from source. AWS is mocked with moto (see test_dsqlite/conftest.py).
+      - run: uv sync --locked --no-build
+      - run: uv run pytest --cov=dsqlite --cov-report=term

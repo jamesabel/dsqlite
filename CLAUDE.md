@@ -1,0 +1,95 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What dsqlite is
+
+A Python library, to be distributed on PyPI under the MIT License, that syncs a local SQLite database between
+machines through an S3 bucket with row-level last-write-wins. No service runs anywhere: the bucket is the only
+shared component. `dsqlite.md` is the design brief; treat a change that contradicts it as a change to the brief
+that needs the owner's agreement, not as an implementation detail.
+
+It is built on two of the owner's libraries, which are used rather than reimplemented (local checkouts are usually
+at `../msqlite` and `../awsimple`):
+
+- [msqlite](https://github.com/jamesabel/msqlite): local SQLite access. Applications keep using
+  `msqlite.Database` exactly as they do without dsqlite.
+- [awsimple](https://github.com/jamesabel/awsimple): S3 (`S3Access`) and notifications (`Pub`/`Sub`).
+
+## Commands
+
+```
+uv sync --no-build                 # wheels only; the venv must be a released Python (see below)
+uv run pytest                      # all tests, AWS mocked with moto
+uv run pytest test_dsqlite/test_sync.py::test_a_write_reaches_the_other_replica
+uv run ruff check src test_dsqlite example
+uv run ruff format src test_dsqlite example
+uv run mypy                        # strict, src/dsqlite only
+uv build
+uv run --group example python example/todo.py   # the PySide6 todo list example (settings are in-app preferences)
+```
+
+- Tests set `AWSIMPLE_USE_MOTO_MOCK=1` in `test_dsqlite/conftest.py` before awsimple is imported. An autouse fixture
+  fails any test that produces an error-level log record.
+- mypy's compiled extension crashes on import under a pre-release interpreter. If `uv run mypy` exits with an access
+  violation, check `uv run python -VV` and recreate the venv on a released Python
+  (`uv venv --clear --python <path to python 3.15.x>`).
+- Supported and tested: Python 3.12 (minimum) and 3.15 (latest). 3.16 is not in the matrix because test
+  dependencies (moto's pyyaml, and docker's pywin32 on Windows) have no 3.16 wheels; the comment in
+  `.github/workflows/tests.yml` says when to add it.
+- Releases go to PyPI only through `.github/workflows/publish.yml` (Trusted Publisher, Provenance).
+
+## Architecture
+
+Three layers, each in one module of `src/dsqlite/`:
+
+- `_sql.py` and `_local.py` (`Local`): everything in the local database, with no network. `_sql.py` generates SQL
+  text; `_local.py` runs it.
+- `_bucket.py` (`Bucket`): object layout, wire format and write-once puts.
+- `_sync.py` (`Sync`, the public class, and `_Worker`, its background thread): push, pull, snapshots, notifications.
+
+### Local state
+
+dsqlite's tables live in the application's database, created by `db.migrate(MIGRATIONS, name="dsqlite")`:
+
+- `dsqlite_state`: one row. Replica id, hybrid logical clock, `applying` flag, push progress.
+- `dsqlite_change`: every write of every synced row, local and remote. It is both the push queue (`origin = 'local'`
+  and `seq > pushed_seq`) and the history.
+- `dsqlite_image_<table>`: one shadow table per synced table holding the row image of each put, keyed by the
+  change's seq. Its columns have no declared type, so values are stored exactly. Do not go back to building row
+  images as JSON text in SQL: SQLite's REAL-to-text conversion is not exact in every version (found on Python 3.12).
+- `dsqlite_row`: the winning stamp of each row, tombstones included. Last-write-wins compares against this.
+- `dsqlite_peer`: per peer, the last seq of its changes applied here.
+
+### Invariants worth knowing before changing anything
+
+- **Triggers are pure SQL** (no user-defined functions), so writes through any connection are captured. They are
+  generated per table in `Table.triggers()` and compared by text with `sqlite_master` on every `Sync` creation;
+  any difference recreates them and runs the baseline.
+- **Triggers skip remote changes** with `WHEN (SELECT applying FROM dsqlite_state) = 0`. `Local.apply()` sets and
+  clears the flag inside its one transaction, so no other connection sees it set.
+- **Trigger bodies avoid `INSERT OR REPLACE`**: inside a trigger the conflict policy of the application's own
+  statement overrides it.
+- **Row keys** (`key_of()` in `_types.py`, `Table.key_expression()` in SQL) must be identical text in SQL and
+  Python and across SQLite versions; they use only integer-to-text and `hex()`. REAL key values are refused.
+- **Stamps** are `(wall_ms, counter, replica)`, compared as tuples. Uniqueness matters per row, not globally (the
+  baseline gives many rows one stamp).
+- **Push is crash safe** because the seq range is recorded (`pending_first`/`pending_last`) before the upload and the
+  object is named by its first seq: a retry writes the same key with the same content. Naming by first seq is also
+  what detects two databases sharing a replica id (`ReplicaIdConflictError`).
+- **A committed seq range holds only whole transactions**, because SQLite serializes writers. That is what makes G5
+  hold without tracking transaction boundaries.
+- **Bucket objects are never overwritten or deleted.** All writes go through `Bucket._put_once()`.
+- **One `S3Access` per thread** (an awsimple requirement); `Bucket.s3` is thread-local.
+- Offline (`BotoCoreError`) is a normal state: the background thread warns and retries. Anything else ends the
+  thread and is re-raised by `Sync.stop()` and `Sync.raise_if_failed()`.
+
+## Non-goals (from the brief)
+
+- A distributed SQL database: no cross-machine transactions, no global constraints.
+- Merging concurrent edits inside one row. Version 1 replaces whole rows.
+- Sustained high write rates.
+
+Assumed scale: 2 to about 20 replicas, databases up to a few GB, bursty writes, sync latency from about zero to
+10 seconds with notifications. The brief numbers its guarantees G1, G2, G3, G5, G6; there is no G4. Tests that
+verify a guarantee have it in their name.

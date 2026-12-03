@@ -1,0 +1,21 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  publish:
+    # Pinned to the current LTS image rather than ubuntu-latest, so the OS changes only when this line does.
+    runs-on: ubuntu-26.04
+    # The PyPI trusted publisher can be restricted to this environment, so only this job can upload.
+    environment: pypi
+    permissions:
+      id-token: write # OIDC token for trusted publishing and for signing the attestations
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.2
+      - run: uv build
+      # Uploads through the PyPI trusted publisher and attaches Provenance (PEP 740 attestations).
+      - uses: pypa/gh-action-pypi-publish@release/v1

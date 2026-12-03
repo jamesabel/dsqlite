@@ -11,7 +11,6 @@ The preferences (asked for on the first run, then under Preferences) are kept wi
 """
 
 import sys
-import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -44,14 +43,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from dsqlite import Change, Sync
+from dsqlite import Change, Sync, uuid7
 
 APPLICATION_NAME = "dsqlite_todo"
 APPLICATION_AUTHOR = "abel"
 TABLE = "todo"
 POLL_S = 10.0  # seconds between looking for other computers' changes when no notification arrives
 
-# The id is a UUID, not an auto-increment integer, so items created on different computers never collide.
+# The id is a version 7 UUID, not an auto-increment integer, so items created on different computers never collide.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS todo (
     id TEXT PRIMARY KEY,
@@ -102,7 +101,7 @@ class TodoStore:
 
     def add(self, title: str, description: str, assignee: str) -> None:
         with self._db.write() as tx:
-            tx.execute("INSERT INTO todo VALUES (?, ?, ?, ?, ?, ?, NULL)", (uuid.uuid4().hex, title, description, assignee, now(), now()))
+            tx.execute("INSERT INTO todo VALUES (?, ?, ?, ?, ?, ?, NULL)", (str(uuid7()), title, description, assignee, now(), now()))
 
     def edit(self, item_id: str, title: str, description: str, assignee: str) -> None:
         with self._db.write() as tx:

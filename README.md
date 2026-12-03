@@ -94,8 +94,21 @@ Credentials come from the usual AWS configuration, or pass `profile_name`, `aws_
 
 ## Limits
 
-- Each synced table needs a declared primary key, and REAL values cannot be primary key values. Use keys that are
-  unique across machines (UUIDs, paths), not auto-increment integers, which collide between replicas.
+- Each synced table needs a declared primary key, and REAL values cannot be primary key values.
+- Choose primary keys that two machines cannot produce independently for different things. dsqlite treats rows with
+  the same primary key as the same row, on every replica. With an auto-increment integer key, two machines that
+  each insert a row while out of sync both get, say, id 7 for unrelated rows; when they sync, the newer row
+  replaces the older one and one of the two inserts is lost. Use a key that is unique wherever it is created:
+  a version 7 UUID, from `dsqlite.uuid7()` (for example `str(uuid7())` in a TEXT column), which also starts with
+  the time, so new rows sit together in the index. A UUID key also keeps a row's history in one piece: history
+  follows the primary key, so if a value that can change (a file's path, say) is the key, a rename becomes a delete
+  of one row and the creation of another, and the history is split between them. Keep such values in an ordinary
+  indexed column instead.
+- Do not make that index `UNIQUE`. Two machines can each create a row with the same value (the same path) while
+  out of sync; with a unique index the second one fails to apply on arrival. The application decides what two such
+  rows mean, for example by keeping the newer one.
+- A natural key is right only where the same key always means the same row and never changes, such as the name
+  of a setting.
 - The whole row is replaced: two machines editing different columns of one row do not merge.
 - The schema of a synced table must be the same on every replica. Changes from a replica with a different schema
   are held (reported in `SyncResult.held` and as a warning) until the local schema matches; create a new `Sync`

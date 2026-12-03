@@ -36,7 +36,7 @@ configuration directory (on Windows, `%LOCALAPPDATA%\abel\dsqlite_todo`).
 - `TodoStore` is plain msqlite code with no reference to dsqlite. Syncing is added by the `Sync(...)` and
   `sync.start()` lines in `Session`.
 - The window shows other computers' changes simply by rereading the local table on a timer.
-- Items use a UUID primary key, so items created on different computers never collide.
+- Items use a version 7 UUID primary key (`dsqlite.uuid7()`), so items created on different computers never collide.
 - **History** lists every recorded write of the selected item, from any computer, and restores an earlier state.
 - If two computers edit the same item, the later edit wins as a whole row.
 - `TodoPreferences` is a `pref.Pref` subclass: assigning to an attribute writes it to the preferences database.

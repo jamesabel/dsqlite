@@ -3,6 +3,7 @@
 from ._bucket import FormatError, ReplicaIdConflictError
 from ._sync import Sync
 from ._types import Change, DSQLiteError, HistoryError, SchemaMismatchError, Stamp, SyncResult, TableError
+from ._uuid import uuid7
 
 __all__ = [
     "Change",
@@ -15,4 +16,5 @@ __all__ = [
     "Sync",
     "SyncResult",
     "TableError",
+    "uuid7",
 ]

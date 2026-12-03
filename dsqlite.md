@@ -51,6 +51,10 @@ Uses the MIT License.
 dsqlite can be used as the state management for a peer-to-peer file sync application that uses 
 common cloud based blob storage - such as AWS S3 - as the peer-to-peer state communication mechanism.
 
+Each file's row is keyed by a UUID v7 rather than by its path, with the path in an indexed (not unique) column, 
+so that a file's history stays in one piece when it is renamed or moved; the application resolves the case of 
+two machines creating the same path while out of sync.
+
 ## Distributed "todo" list
 
 dsqlite can be used to create a "todo" list that can be accessed across multiple computers.

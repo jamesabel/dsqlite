@@ -8,14 +8,24 @@ from types import TracebackType
 from typing import Any, Self
 
 from awsimple import Pub, Sub
-from botocore.exceptions import BotoCoreError
+from botocore.exceptions import BotoCoreError, ClientError
 from msqlite import Database
 
 from ._bucket import Bucket
 from ._local import Local
-from ._types import Change, SchemaMismatchError, Stamp, SyncResult
+from ._types import Change, SchemaMismatchError, Stamp, SyncResult, Usage
 
 log = logging.getLogger("dsqlite")
+
+# The error codes with which AWS refuses a request for a reason that passes: throttling, and credentials that have
+# expired (which are renewed outside this process). A status of 429 or of 500 and above is a passing refusal too.
+_TRANSIENT_CODES = frozenset({"ExpiredToken", "ExpiredTokenException", "RequestExpired", "RequestLimitExceeded", "RequestTimeout", "SlowDown", "Throttling", "ThrottlingException"})
+
+
+def _is_transient(error: ClientError) -> bool:
+    """True if AWS refused a request for a reason that passes, so that the request is worth making again later."""
+    status = int(error.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0))
+    return status == 429 or status >= 500 or error.response.get("Error", {}).get("Code") in _TRANSIENT_CODES
 
 
 class Sync:
@@ -35,6 +45,10 @@ class Sync:
     :param poll_s: seconds between background pulls when no notification arrives
     :param local_poll_s: seconds between background checks of the local database for changes to push
     :param snapshot_every: upload a snapshot after this many change objects have been pushed or pulled (0 for never)
+    :param profile_name: the AWS profile to use (the default profile if not given)
+    :param aws_access_key_id: AWS credentials, instead of a profile's
+    :param aws_secret_access_key: AWS credentials, instead of a profile's
+    :param region_name: the AWS region (the profile's if not given)
     """
 
     def __init__(
@@ -62,7 +76,6 @@ class Sync:
         self._poll_s = poll_s
         self._local_poll_s = local_poll_s
         self._snapshot_every = snapshot_every
-        self._objects_since_snapshot = 0
         self._lock = threading.Lock()  # one sync cycle at a time
         self._worker: _Worker | None = None
 
@@ -70,6 +83,11 @@ class Sync:
     def replica(self) -> str:
         """This database's replica id."""
         return self._local.replica
+
+    @property
+    def usage(self) -> Usage:
+        """What this Sync has used of S3 that AWS charges for, since it was created, by every thread."""
+        return self._bucket.usage()
 
     # one cycle
 
@@ -79,11 +97,12 @@ class Sync:
         with self._lock:
             self._push(result)
             self._pull(result)
-            if self._snapshot_every and self._objects_since_snapshot >= self._snapshot_every:
+            if self._snapshot_every and self._local.objects_since_snapshot() >= self._snapshot_every:
                 self._snapshot()
         return result
 
     def _push(self, result: SyncResult) -> None:
+        """Upload the local changes that are not in the bucket yet, as one object per seq range."""
         # Twice at most: a range left by an interrupted push goes first, unchanged, then whatever was written since.
         for _attempt in range(2):
             pending = self._local.start_push()
@@ -94,20 +113,23 @@ class Sync:
                 self._local.set_flag("registered")
             first, last = pending
             changes = self._local.local_changes(first, last)
+            if not changes:  # the range holds only changes of tables that are not synced any more
+                self._local.finish_push(last, uploaded=False)
+                continue
             key = self._bucket.put_changes(self.replica, first, last, changes)
             self._local.finish_push(last)
             result.pushed += len(changes)
-            self._objects_since_snapshot += 1
             if self._worker is not None:
                 self._worker.publish(key)
 
     def _pull(self, result: SyncResult) -> None:
+        """Apply the other replicas' change objects that have not been applied here, after the newest snapshot on the first pull."""
         if not self._local.flag("bootstrapped"):
             snapshot = self._bucket.latest_snapshot()
             if snapshot is not None:
                 changes, positions = snapshot
                 positions.pop(self.replica, None)
-                if not self._apply(changes, positions, result, "snapshot"):
+                if not self._apply(changes, positions, result, "snapshot", objects=0):
                     return
             self._local.set_flag("bootstrapped")
         positions = self._local.peer_positions()
@@ -116,13 +138,17 @@ class Sync:
                 continue
             for key in self._bucket.changes_after(peer, positions.get(peer, 0)):
                 changes, last_seq = self._bucket.get_changes(key)
-                if not self._apply(changes, {peer: last_seq}, result, peer):
+                if not self._apply(changes, {peer: last_seq}, result, peer, objects=1):
                     break
-                self._objects_since_snapshot += 1
 
-    def _apply(self, changes: list[Change], positions: dict[str, int], result: SyncResult, source: str) -> bool:
+    def _apply(self, changes: list[Change], positions: dict[str, int], result: SyncResult, source: str, objects: int) -> bool:
+        """
+        Apply the changes of one object from ``source`` (a peer's replica id, or "snapshot"), which counts as
+        ``objects`` change objects towards the next snapshot. Returns False if they are held because the local
+        schema does not match, in which case nothing later from that source may be applied.
+        """
         try:
-            applied, superseded = self._local.apply(changes, positions)
+            applied, superseded = self._local.apply(changes, positions, objects)
         except SchemaMismatchError as e:
             # Expected while replicas are being upgraded one at a time: the changes wait in the bucket.
             log.warning(f"changes from {source} are held until the local schema matches: {e}")
@@ -140,9 +166,10 @@ class Sync:
             return self._snapshot()
 
     def _snapshot(self) -> str:
+        """snapshot(), for a caller that holds the lock."""
         changes, positions = self._local.snapshot()
         key = self._bucket.put_snapshot(self.replica, changes, positions)
-        self._objects_since_snapshot = 0
+        self._local.snapshot_uploaded()
         return key
 
     # history
@@ -208,7 +235,12 @@ class Sync:
 
 
 class _Worker(threading.Thread):
-    """The background thread of a Sync."""
+    """
+    The background thread of a Sync: a sync cycle, then a wait for something to sync, until stopped.
+
+    Being offline, or refused by AWS for a reason that passes (throttling, expired credentials), does not end it.
+    Any other exception does, and is kept for Sync.stop() and Sync.raise_if_failed().
+    """
 
     def __init__(self, sync: Sync) -> None:
         super().__init__(name="dsqlite", daemon=True)
@@ -220,6 +252,7 @@ class _Worker(threading.Thread):
         self._failure: Exception | None = None
 
     def run(self) -> None:
+        """Sync and wait in turn until stop() is called or a fault ends the thread."""
         try:
             while not self._stop_event.is_set():
                 self._cycle()
@@ -233,31 +266,42 @@ class _Worker(threading.Thread):
                     node.request_exit()
 
     def _cycle(self) -> None:
+        """One sync, and the notifications once the bucket has been reached."""
         try:
             self._sync.sync()
+            if self._sync._notifications:
+                self._notify()
         except BotoCoreError as e:
             # Being offline is a normal state: local reads and writes carry on, and the next cycle tries again.
-            log.warning(f"sync postponed, the bucket could not be reached: {e}")
-            return
-        if self._sync._notifications:
-            self._notify()
+            log.warning(f"sync postponed, AWS could not be reached: {e}")
+        except ClientError as e:
+            if not _is_transient(e):
+                raise
+            # So is being refused for a reason that passes, e.g. throttling or credentials that are being renewed.
+            log.warning(f"sync postponed, AWS refused the request for now: {e}")
 
     def _notify(self) -> None:
         """Start Pub/Sub once the bucket has been reached, and fail if either has."""
         sync = self._sync
-        if self._pub is None or self._sub is None:
-            self._pub = Pub(sync._channel, node_name=sync.replica, **sync._aws)
-            self._sub = Sub(sync._channel, node_name=sync.replica, sub_callback=self._on_message, **sync._aws)
-            self._pub.start()
-            self._sub.start()
+        # Each is kept only once it has started, so that a start that fails (e.g. offline) is made again next cycle.
+        if self._pub is None:
+            pub = Pub(sync._channel, node_name=sync.replica, **sync._aws)
+            pub.start()
+            self._pub = pub
+        if self._sub is None:
+            sub = Sub(sync._channel, node_name=sync.replica, sub_callback=self._on_message, **sync._aws)
+            sub.start()
+            self._sub = sub
         self._pub.raise_if_failed()
         self._sub.raise_if_failed()
 
     def _on_message(self, message: dict[str, Any]) -> None:
+        """A notification has arrived (on the subscriber's thread): wake the thread if another replica sent it."""
         if message.get("replica") != self._sync.replica:
             self._wake.set()
 
     def publish(self, key: str) -> None:
+        """Tell the other replicas that this one has pushed the object ``key`` (if the notifications have started)."""
         if self._pub is not None:
             self._pub.publish({"replica": self._sync.replica, "key": key})
 
@@ -272,6 +316,7 @@ class _Worker(threading.Thread):
                 return
 
     def stop(self) -> None:
+        """End the thread after its current cycle, and wait for it."""
         self._stop_event.set()
         self._wake.set()
         self.join()
@@ -280,5 +325,6 @@ class _Worker(threading.Thread):
         # The subscriber is a daemon thread in an SQS long poll of up to 20 seconds; it exits by itself.
 
     def raise_if_failed(self) -> None:
+        """Raise the exception that ended the thread, if one did."""
         if self._failure is not None:
             raise self._failure

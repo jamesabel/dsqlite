@@ -5,19 +5,40 @@ Rows are read by index, so the application's Database may use the default row fa
 """
 
 from collections.abc import Sequence
+from dataclasses import astuple
 from typing import Any
 
 from msqlite import Database, Transaction
 
-from ._sql import MIGRATIONS, SEQ, Table, check_database, install, quote_identifier, read_table
+from ._sql import CHANGE_COLUMNS, MIGRATIONS, ROW_COLUMNS, SEQ, STAMP, STAMP_COLUMNS, Table, check_database, install, quote_identifier, read_table, remove_unsynced, same_stamp, stamp_columns
 from ._types import Change, HistoryError, SchemaMismatchError, Stamp, TableError, key_of, values_of
 
-# A change that is the current state of its row.
-_CURRENT = "EXISTS (SELECT 1 FROM dsqlite_row AS r WHERE r.tbl = c.tbl AND r.key = c.key AND r.wall_ms = c.wall_ms AND r.counter = c.counter AND r.replica = c.replica)"
+# Conditions on dsqlite_change (alias c), for Local._read():
+_CURRENT = f"EXISTS (SELECT 1 FROM dsqlite_row AS r WHERE r.tbl = c.tbl AND r.key = c.key AND {same_stamp('r', 'c')})"  # the change is the current state of its row
+_HAS_STAMP = " AND ".join(f"c.{column} = ?" for column in STAMP)  # the change has the stamp given as parameters
+
+
+def _replica(tx: Transaction) -> str:
+    """This database's replica id."""
+    return str(tx.execute("SELECT replica FROM dsqlite_state").fetchone()[0])
+
+
+def _peer_positions(tx: Transaction) -> dict[str, int]:
+    """Per peer replica, the last seq of its changes that has been applied here."""
+    return {str(row[0]): int(row[1]) for row in tx.execute("SELECT replica, last_seq FROM dsqlite_peer").fetchall()}
 
 
 class Local:
-    """dsqlite's tables and triggers in one local database."""
+    """
+    dsqlite's tables and triggers in one local database.
+
+    Creating one brings dsqlite's own schema up to date, installs the change-capture triggers of the synced tables,
+    records whatever was written to them while no triggers were there, and removes the triggers of tables that are
+    not synced any more.
+
+    :param db: the application's database
+    :param tables: the names of the tables to sync
+    """
 
     def __init__(self, db: Database, tables: Sequence[str]) -> None:
         if not tables:
@@ -29,9 +50,11 @@ class Local:
             self.tables = {name: read_table(tx, name) for name in tables}
             for table in self.tables.values():
                 install(tx, table)
-            self.replica = str(tx.execute("SELECT replica FROM dsqlite_state").fetchone()[0])
+            remove_unsynced(tx, self.tables)
+            self.replica = _replica(tx)
 
     def _table(self, name: str) -> Table:
+        """A synced table, by name."""
         try:
             return self.tables[name]
         except KeyError:
@@ -45,12 +68,15 @@ class Local:
             raise TableError(f'the primary key of "{table.name}" has {len(table.pk)} column(s), got {len(values)} value(s)')
         return key_of(values)
 
-    def _read(self, tx: Transaction, tables: Sequence[Table], where: str, parameters: tuple[Any, ...]) -> list[Change]:
-        """The recorded changes of the tables that match a condition on dsqlite_change (alias c), with their row images, in seq order."""
+    def _read(self, tx: Transaction, where: str, parameters: tuple[Any, ...] = (), tables: Sequence[Table] | None = None) -> list[Change]:
+        """
+        The recorded changes that match a condition on dsqlite_change (alias c), with their row images, in seq order.
+        ``tables`` limits them to those tables; the default is every synced table.
+        """
         found: list[tuple[int, Change]] = []
-        for table in tables:
+        for table in self.tables.values() if tables is None else tables:
             rows = tx.execute(
-                f"SELECT c.seq, c.key, c.op, c.wall_ms, c.counter, c.replica, c.origin, {table.column_list('i')} "
+                f"SELECT c.seq, c.key, c.op, {stamp_columns('c')}, c.origin, {table.column_list('i')} "
                 f"FROM dsqlite_change AS c LEFT JOIN {table.shadow} AS i ON i.{SEQ} = c.seq WHERE c.tbl = ? AND {where}",
                 (table.name, *parameters),
             ).fetchall()
@@ -65,7 +91,7 @@ class Local:
         """Every recorded write of one row, oldest first."""
         key = self.key(table_name, pk)
         with self.db.read() as tx:
-            return sorted(self._read(tx, [self._table(table_name)], "c.key = ?", (key,)), key=lambda change: change.stamp)
+            return sorted(self._read(tx, "c.key = ?", (key,), [self._table(table_name)]), key=lambda change: change.stamp)
 
     def restore(self, table_name: str, pk: Any, stamp: Stamp) -> None:
         """
@@ -75,13 +101,14 @@ class Local:
         table = self._table(table_name)
         key = self.key(table_name, pk)
         with self.db.write() as tx:
-            found = self._read(tx, [table], "c.key = ? AND c.wall_ms = ? AND c.counter = ? AND c.replica = ?", (key, stamp.wall_ms, stamp.counter, stamp.replica))
+            found = self._read(tx, f"c.key = ? AND {_HAS_STAMP}", (key, *astuple(stamp)), [table])
             if not found:
                 raise HistoryError(f'no write of "{table.name}" {values_of(key)} with {stamp}')
             self._write(tx, table, found[0])
 
     @staticmethod
     def _check(table: Table, change: Change) -> None:
+        """Raise SchemaMismatchError if the change's row does not have exactly the table's columns."""
         if change.row is not None and set(change.row) != set(table.columns):
             raise SchemaMismatchError(f'table "{table.name}" has columns {sorted(table.columns)} here, the change has {sorted(change.row)}')
 
@@ -113,23 +140,32 @@ class Local:
     def local_changes(self, first: int, last: int) -> list[Change]:
         """The local changes in a seq range, in order. Writers are serialized, so a committed range holds only whole transactions."""
         with self.db.read() as tx:
-            return self._read(tx, list(self.tables.values()), "c.origin = 'local' AND c.seq BETWEEN ? AND ?", (first, last))
+            return self._read(tx, "c.origin = 'local' AND c.seq BETWEEN ? AND ?", (first, last))
 
-    def finish_push(self, last: int) -> None:
+    def finish_push(self, last: int, uploaded: bool = True) -> None:
+        """
+        Record that the range started by start_push(), which ends at ``last``, is done. ``uploaded`` says that it is
+        in the bucket as a change object, which counts towards the next snapshot; a range that holds no changes of
+        the synced tables is done without one.
+        """
         with self.db.write() as tx:
-            tx.execute("UPDATE dsqlite_state SET pushed_seq = ?, pending_first = NULL, pending_last = NULL", (last,))
+            tx.execute(
+                "UPDATE dsqlite_state SET pushed_seq = ?, pending_first = NULL, pending_last = NULL, objects_since_snapshot = objects_since_snapshot + ?",
+                (last, int(uploaded)),
+            )
 
     # pull
 
     def peer_positions(self) -> dict[str, int]:
         """Per peer replica, the last seq of its changes that has been applied here."""
         with self.db.read() as tx:
-            return {str(row[0]): int(row[1]) for row in tx.execute("SELECT replica, last_seq FROM dsqlite_peer").fetchall()}
+            return _peer_positions(tx)
 
-    def apply(self, changes: Sequence[Change], positions: dict[str, int]) -> tuple[int, int]:
+    def apply(self, changes: Sequence[Change], positions: dict[str, int], objects: int = 0) -> tuple[int, int]:
         """
         Apply remote changes in one transaction and advance the peer positions with them. A change is written to its
         table only if its stamp is greater than the row's current one; every change is recorded in the history.
+        ``objects`` is how many change objects the changes are, which count towards the next snapshot.
         Returns (changes that won, changes that were superseded).
 
         Raises SchemaMismatchError, leaving the database untouched, if a change does not fit the local schema.
@@ -146,31 +182,32 @@ class Local:
                 stamp = change.stamp
                 newest = max(newest, stamp)
                 recorded = tx.execute(
-                    "INSERT OR IGNORE INTO dsqlite_change (tbl, key, op, wall_ms, counter, replica, origin) VALUES (?, ?, ?, ?, ?, ?, 'remote')",
-                    (table.name, change.key, change.op, stamp.wall_ms, stamp.counter, stamp.replica),
+                    f"INSERT OR IGNORE INTO dsqlite_change ({CHANGE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, 'remote')",
+                    (table.name, change.key, change.op, *astuple(stamp)),
                 )
                 if recorded.rowcount == 1 and change.row is not None:  # not already in the history
                     tx.execute(table.image_sql(), (recorded.lastrowid, *(change.row[column] for column in table.columns)))
-                current = tx.execute("SELECT wall_ms, counter, replica FROM dsqlite_row WHERE tbl = ? AND key = ?", (table.name, change.key)).fetchone()
-                if current is not None and stamp <= Stamp(current[0], current[1], current[2]):
+                current = tx.execute(f"SELECT {STAMP_COLUMNS} FROM dsqlite_row WHERE tbl = ? AND key = ?", (table.name, change.key)).fetchone()
+                if current is not None and stamp <= Stamp(*current):
                     superseded += 1
                     continue
                 self._write(tx, table, change)
                 tx.execute(
-                    "INSERT OR REPLACE INTO dsqlite_row (tbl, key, wall_ms, counter, replica, deleted) VALUES (?, ?, ?, ?, ?, ?)",
-                    (table.name, change.key, stamp.wall_ms, stamp.counter, stamp.replica, int(change.op == "delete")),
+                    f"INSERT OR REPLACE INTO dsqlite_row ({ROW_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?)",
+                    (table.name, change.key, *astuple(stamp), int(change.op == "delete")),
                 )
                 applied += 1
             # The next local write must get a stamp greater than everything seen.
             tx.execute("UPDATE dsqlite_state SET wall_ms = ?1, counter = ?2 WHERE (wall_ms, counter) < (?1, ?2)", (newest.wall_ms, newest.counter))
             for replica, last_seq in positions.items():
                 tx.execute("INSERT INTO dsqlite_peer (replica, last_seq) VALUES (?1, ?2) ON CONFLICT (replica) DO UPDATE SET last_seq = MAX(last_seq, ?2)", (replica, last_seq))
-            tx.execute("UPDATE dsqlite_state SET applying = 0")
+            tx.execute("UPDATE dsqlite_state SET applying = 0, objects_since_snapshot = objects_since_snapshot + ?", (objects,))
         return applied, superseded
 
     # bookkeeping
 
     def has_unpushed(self) -> bool:
+        """True if there are local changes that no push has started for."""
         with self.db.read() as tx:
             return bool(tx.execute("SELECT EXISTS (SELECT 1 FROM dsqlite_change WHERE origin = 'local' AND seq > (SELECT pushed_seq FROM dsqlite_state))").fetchone()[0])
 
@@ -180,6 +217,7 @@ class Local:
             return bool(tx.execute(f"SELECT {quote_identifier(name)} FROM dsqlite_state").fetchone()[0])
 
     def set_flag(self, name: str) -> None:
+        """Set the ``registered`` or ``bootstrapped`` flag, which then stays set."""
         with self.db.write() as tx:
             tx.execute(f"UPDATE dsqlite_state SET {quote_identifier(name)} = 1")
 
@@ -190,7 +228,7 @@ class Local:
         """
         with self.db.write() as tx:
             tx.execute("UPDATE dsqlite_state SET replica = lower(hex(randomblob(16))), registered = 0, pushed_seq = 0, pending_first = NULL, pending_last = NULL")
-            self.replica = str(tx.execute("SELECT replica FROM dsqlite_state").fetchone()[0])
+            self.replica = _replica(tx)
         return self.replica
 
     # snapshot
@@ -201,7 +239,17 @@ class Local:
         replica's changes that the view includes (this replica's own being what it has pushed).
         """
         with self.db.read() as tx:
-            changes = self._read(tx, list(self.tables.values()), _CURRENT, ())
-            positions = {str(row[0]): int(row[1]) for row in tx.execute("SELECT replica, last_seq FROM dsqlite_peer").fetchall()}
+            changes = self._read(tx, _CURRENT)
+            positions = _peer_positions(tx)
             positions[self.replica] = int(tx.execute("SELECT pushed_seq FROM dsqlite_state").fetchone()[0])
         return changes, positions
+
+    def objects_since_snapshot(self) -> int:
+        """How many change objects this replica has pushed or pulled since it last uploaded a snapshot, in any process."""
+        with self.db.read() as tx:
+            return int(tx.execute("SELECT objects_since_snapshot FROM dsqlite_state").fetchone()[0])
+
+    def snapshot_uploaded(self) -> None:
+        """Start counting change objects towards the next snapshot again."""
+        with self.db.write() as tx:
+            tx.execute("UPDATE dsqlite_state SET objects_since_snapshot = 0")

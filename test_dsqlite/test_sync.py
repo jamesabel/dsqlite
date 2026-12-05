@@ -6,11 +6,11 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from awsimple import S3Access
-from botocore.exceptions import EndpointConnectionError
+from awsimple import Pub, S3Access
+from botocore.exceptions import ClientError, EndpointConnectionError
 from msqlite import Database
 
-from dsqlite import ReplicaIdConflictError, Sync
+from dsqlite import ReplicaIdConflictError, Sync, Usage
 from dsqlite._bucket import Bucket, load
 
 SCHEMA = "CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER, note TEXT)"
@@ -306,4 +306,141 @@ def test_the_background_thread_survives_being_offline_and_reports_faults(tmp_pat
     with pytest.raises(ZeroDivisionError):
         a.sync.raise_if_failed()
     with pytest.raises(ZeroDivisionError):
+        a.sync.stop()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_usage_counts_the_requests_and_bytes_of_a_sync(tmp_path: Path, bucket: str) -> None:
+    a, b = Replica(tmp_path, bucket, "a"), Replica(tmp_path, bucket, "b")
+    assert a.sync.usage == Usage()  # creating a Sync makes no request
+    a.execute("INSERT INTO files VALUES ('x', 1, 'from a')")
+    a.sync.sync()
+    pushed = a.sync.usage
+    assert pushed.uploads == 2  # the replica's registration and its one change object
+    assert pushed.downloads == 0
+    assert pushed.uploaded_bytes == sum(len(S3Access(bucket).read_bytes(key)) for key in keys(bucket, "replicas") + keys(bucket, "changes"))
+    assert pushed.tier1_requests > pushed.uploads  # the bucket listings of the pull as well
+    assert pushed.tier2_requests >= pushed.uploads  # each write is checked
+    b.sync.sync()
+    pulled = b.sync.usage
+    assert (pulled.uploads, pulled.uploaded_bytes, pulled.downloads) == (0, 0, 1)
+    assert pulled.downloaded_bytes == len(S3Access(bucket).read_bytes(keys(bucket, "changes")[0]))
+    assert a.sync.usage == pushed  # each Sync counts its own
+    both = pushed + pulled
+    assert (both.uploads, both.downloads, both.tier1_requests) == (2, 1, pushed.tier1_requests + pulled.tier1_requests)
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_usage_includes_the_background_thread(tmp_path: Path, bucket: str) -> None:
+    a = Replica(tmp_path, bucket, "a", notifications=False, poll_s=0.2, local_poll_s=0.05)
+    with a.sync:
+        a.execute("INSERT INTO files VALUES ('x', 1, NULL)")
+        wait_for(lambda: a.sync.usage.uploads == 2)
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_row_deleted_by_a_replace_is_deleted_on_the_other_replica(tmp_path: Path, bucket: str) -> None:
+    schema = "CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER, note TEXT UNIQUE)"
+    a, b = Replica(tmp_path, bucket, "a", schema), Replica(tmp_path, bucket, "b", schema)
+    a.execute("INSERT INTO files VALUES ('x', 1, 'only one')")
+    a.sync.sync()
+    b.sync.sync()
+    assert b.rows() == [("x", 1, "only one")]
+    a.execute("INSERT OR REPLACE INTO files VALUES ('y', 2, 'only one')")  # deletes x on a
+    a.sync.sync()
+    b.sync.sync()
+    assert a.rows() == b.rows() == [("y", 2, "only one")]
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_changes_of_a_table_that_is_not_synced_any_more_are_not_uploaded(tmp_path: Path, bucket: str) -> None:
+    a = Replica(tmp_path, bucket, "a")
+    a.execute("CREATE TABLE other (id TEXT PRIMARY KEY)")
+    both = Sync(a.db, bucket, "db", ["files", "other"])
+    a.execute("INSERT INTO other VALUES ('o')")
+    only_files = Sync(a.db, bucket, "db", ["files"])
+    assert only_files.sync().pushed == 0
+    assert keys(bucket, "changes") == []  # no empty change object
+    a.execute("INSERT INTO other VALUES ('p')", "INSERT INTO files VALUES ('x', 1, NULL)")
+    assert only_files.sync().pushed == 1
+    assert len(keys(bucket, "changes")) == 1
+    assert both.replica == only_files.replica
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_snapshot_is_due_after_snapshot_every_objects_of_every_run(tmp_path: Path, bucket: str) -> None:
+    a = Replica(tmp_path, bucket, "a", snapshot_every=2)
+    a.execute("INSERT INTO files VALUES ('x', 1, NULL)")
+    a.sync.sync()
+    assert keys(bucket, "snapshots") == []
+    again = Sync(a.db, bucket, "db", ["files"], snapshot_every=2)  # as the next run of the application
+    a.execute("INSERT INTO files VALUES ('y', 1, NULL)")
+    again.sync()
+    assert len(keys(bucket, "snapshots")) == 1
+    a.execute("INSERT INTO files VALUES ('z', 1, NULL)")
+    again.sync()
+    assert len(keys(bucket, "snapshots")) == 1  # counting started again
+
+
+def client_error(code: str, status: int) -> ClientError:
+    return ClientError({"Error": {"Code": code, "Message": code}, "ResponseMetadata": {"HTTPStatusCode": status}}, "ListObjectsV2")
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+@pytest.mark.parametrize("refusal", [client_error("SlowDown", 503), client_error("InternalError", 500), client_error("ExpiredToken", 400), client_error("TooManyRequests", 429)])
+def test_the_background_thread_survives_a_refusal_that_passes(tmp_path: Path, bucket: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, refusal: ClientError) -> None:
+    a = Replica(tmp_path, bucket, "a", notifications=False, poll_s=0.1, local_poll_s=0.05)
+    real_keys = S3Access.keys
+    refusals = [refusal]
+
+    def keys_or_refuse(self: S3Access, *args: str, **kwargs: str) -> list[str]:
+        if refusals:
+            raise refusals[0]
+        return real_keys(self, *args, **kwargs)
+
+    monkeypatch.setattr(S3Access, "keys", keys_or_refuse)
+    with a.sync:
+        wait_for(lambda: "AWS refused the request for now" in caplog.text)
+        assert a.sync.failure is None
+        refusals.clear()  # AWS accepts requests again
+        a.execute("INSERT INTO files VALUES ('x', 1, NULL)")
+        wait_for(lambda: len(keys(bucket, "changes")) == 1)
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_background_thread_ends_on_a_refusal_that_does_not_pass(tmp_path: Path, bucket: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    a = Replica(tmp_path, bucket, "a", notifications=False, poll_s=0.1, local_poll_s=0.05)
+
+    def refuse(self: S3Access, *args: str, **kwargs: str) -> list[str]:
+        raise client_error("AccessDenied", 403)
+
+    monkeypatch.setattr(S3Access, "keys", refuse)
+    monkeypatch.setattr("threading.excepthook", lambda args: None)  # the refusal is expected to end the thread
+    a.sync.start()
+    wait_for(lambda: a.sync.failure is not None)
+    with pytest.raises(ClientError, match="AccessDenied"):
+        a.sync.stop()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_background_thread_survives_being_offline_when_the_notifications_start(tmp_path: Path, bucket: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    offline = [True]
+
+    class PubOrOffline(Pub):  # type: ignore[misc]
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            if offline:
+                raise EndpointConnectionError(endpoint_url="https://sns.amazonaws.com")
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr("dsqlite._sync.Pub", PubOrOffline)
+    a = Replica(tmp_path, bucket, "a", poll_s=0.1, local_poll_s=0.05)
+    a.sync.start()
+    try:
+        wait_for(lambda: "AWS could not be reached" in caplog.text)
+        worker = a.sync._worker
+        assert worker is not None and worker.is_alive() and worker._pub is None and worker._sub is None
+        offline.clear()
+        wait_for(lambda: worker._pub is not None and worker._sub is not None)
+        assert a.sync.failure is None
+    finally:
         a.sync.stop()

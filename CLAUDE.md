@@ -26,7 +26,7 @@ uv run ruff check src test_dsqlite example
 uv run ruff format src test_dsqlite example
 uv run mypy                        # strict, src/dsqlite only
 uv build
-uv run --group example python example/todo.py   # the PySide6 todo list example (settings are in-app preferences)
+uv run --group example python -m example.todo   # the PySide6 todo list example, a package (settings are in-app preferences)
 ```
 
 - Tests set `AWSIMPLE_USE_MOTO_MOCK=1` in `test_dsqlite/conftest.py` before awsimple is imported. An autouse fixture
@@ -52,7 +52,8 @@ Three layers, each in one module of `src/dsqlite/`:
 
 dsqlite's tables live in the application's database, created by `db.migrate(MIGRATIONS, name="dsqlite")`:
 
-- `dsqlite_state`: one row. Replica id, hybrid logical clock, `applying` flag, push progress.
+- `dsqlite_state`: one row. Replica id, hybrid logical clock, `applying` flag, push progress, and the count of
+  change objects since the last snapshot (in the database so that it survives the process).
 - `dsqlite_change`: every write of every synced row, local and remote. It is both the push queue (`origin = 'local'`
   and `seq > pushed_seq`) and the history.
 - `dsqlite_image_<table>`: one shadow table per synced table holding the row image of each put, keyed by the
@@ -60,6 +61,7 @@ dsqlite's tables live in the application's database, created by `db.migrate(MIGR
   images as JSON text in SQL: SQLite's REAL-to-text conversion is not exact in every version (found on Python 3.12).
 - `dsqlite_row`: the winning stamp of each row, tombstones included. Last-write-wins compares against this.
 - `dsqlite_peer`: per peer, the last seq of its changes applied here.
+- `dsqlite_replaced`: scratch. The rows that the write in progress replaces (see the REPLACE invariant below).
 
 ### Invariants worth knowing before changing anything
 
@@ -70,6 +72,14 @@ dsqlite's tables live in the application's database, created by `db.migrate(MIGR
   clears the flag inside its one transaction, so no other connection sees it set.
 - **Trigger bodies avoid `INSERT OR REPLACE`**: inside a trigger the conflict policy of the application's own
   statement overrides it.
+- **A REPLACE fires no delete trigger for the rows it removes.** A table with unique indexes besides its primary key
+  gets two more pairs of triggers: BEFORE INSERT/UPDATE note the rows that have the NEW row's unique values in
+  `dsqlite_replaced`, and AFTER INSERT/UPDATE, which only fire if the write happened, record them as deleted. The
+  BEFORE trigger empties the table first, because a write that did not happen (`INSERT OR IGNORE`) leaves its notes
+  behind. Partial and expression unique indexes are not covered.
+- **Only the synced tables have dsqlite triggers.** `install()` drops those it no longer wants on a table and
+  `remove_unsynced()` those of tables left out of `tables`. A push range with no changes of synced tables is
+  finished without uploading an object.
 - **Row keys** (`key_of()` in `_types.py`, `Table.key_expression()` in SQL) must be identical text in SQL and
   Python and across SQLite versions; they use only integer-to-text and `hex()`. REAL key values are refused.
 - **Stamps** are `(wall_ms, counter, replica)`, compared as tuples. Uniqueness matters per row, not globally (the
@@ -80,9 +90,11 @@ dsqlite's tables live in the application's database, created by `db.migrate(MIGR
 - **A committed seq range holds only whole transactions**, because SQLite serializes writers. That is what makes G5
   hold without tracking transaction boundaries.
 - **Bucket objects are never overwritten or deleted.** All writes go through `Bucket._put_once()`.
-- **One `S3Access` per thread** (an awsimple requirement); `Bucket.s3` is thread-local.
-- Offline (`BotoCoreError`) is a normal state: the background thread warns and retries. Anything else ends the
-  thread and is re-raised by `Sync.stop()` and `Sync.raise_if_failed()`.
+- **One `S3Access` per thread** (an awsimple requirement); `Bucket.s3` is thread-local. `Bucket.usage()` (the public
+  `Sync.usage`) adds up the request counts awsimple keeps in each of them (`S3Access.usage`).
+- Offline (`BotoCoreError`) is a normal state, and so is a refusal by AWS that passes (`_is_transient()`: throttling,
+  5xx, expired credentials): the background thread warns and retries, also while starting the notifications.
+  Anything else ends the thread and is re-raised by `Sync.stop()` and `Sync.raise_if_failed()`.
 
 ## Non-goals (from the brief)
 

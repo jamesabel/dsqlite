@@ -58,7 +58,7 @@ current stamp, and is added to the history either way.
 ```
 
 Change objects are never deleted, so the bucket holds the complete history. A snapshot is uploaded every
-`snapshot_every` change objects (default 1000) or by `sync.snapshot()`; a new replica starts from the newest snapshot
+`snapshot_every` change objects (default 1000, counted across runs of the application) or by `sync.snapshot()`; a new replica starts from the newest snapshot
 and reads only the change objects after it.
 
 ## History
@@ -83,9 +83,26 @@ addition to S3, and the credentials need access to them. With `Sync(..., notific
 Credentials come from the usual AWS configuration, or pass `profile_name`, `aws_access_key_id`,
 `aws_secret_access_key` and `region_name`.
 
+## Usage and cost
+
+`sync.usage` is what the `Sync` has used of S3 that AWS charges for, since it was created, on every thread:
+
+```python
+usage = sync.usage
+usage.uploads, usage.uploaded_bytes      # objects written, and their (compressed) size
+usage.downloads, usage.downloaded_bytes  # objects read, and their size: what data transfer out is charged for
+usage.tier1_requests                     # requests priced as PUT/LIST: the uploads and the bucket listings
+usage.tier2_requests                     # requests priced as GET: the downloads and the checks of what was written
+```
+
+It has no prices, which differ by region and change, and it does not count the notifications (SNS, SQS and
+DynamoDB). Two `Usage` values add up with `+`. The [todo example](example/README.md) turns it into an estimated cost.
+
 ## Errors
 
 - Offline: `sync()` raises the botocore error; the background thread logs a warning and tries again next cycle.
+  It does the same when AWS refuses a request for a reason that passes: throttling, a server error, or credentials
+  that have expired (renew them and syncing carries on). Any other refusal, such as access denied, ends the thread.
 - `Sync.raise_if_failed()` and `Sync.stop()` raise whatever ended the background thread; `Sync.failure` returns it.
 - `ReplicaIdConflictError`: two databases share a replica id, because a database file was copied. Call
   `sync.new_replica_id()` once on the copy.
@@ -114,8 +131,10 @@ Credentials come from the usual AWS configuration, or pass `profile_name`, `aws_
   are held (reported in `SyncResult.held` and as a warning) until the local schema matches; create a new `Sync`
   after changing the schema.
 - Constraints other than the primary key are local. There are no transactions or constraints across machines.
-- A row deleted with `INSERT OR REPLACE` through a secondary unique constraint is not seen as a delete unless
-  `PRAGMA recursive_triggers` is on.
+- A row that `INSERT OR REPLACE`, `UPDATE OR REPLACE` or `REPLACE` deletes because the new row has its unique values
+  is recorded as deleted. The exception is a unique index that is partial or on an expression: a row deleted through
+  one of those is not seen as a delete unless `PRAGMA recursive_triggers` is on.
+- A table that is left out of `tables` is no longer recorded from then on. Its earlier history stays in the database.
 - A table that already has rows when `Sync` is first attached has them recorded as written at that moment.
 - Meant for 2 to around 20 replicas, databases up to a few GB and bursty writes, not sustained high write rates.
 - Requires Python 3.12 or later, SQLite 3.33 or later, and a UTF-8 database.

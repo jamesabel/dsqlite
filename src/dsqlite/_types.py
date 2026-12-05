@@ -1,7 +1,7 @@
 """Value types and exceptions shared across dsqlite."""
 
-from dataclasses import dataclass, field
-from typing import Any, Literal
+from dataclasses import astuple, dataclass, field
+from typing import Any, Literal, Self
 
 type Op = Literal["put", "delete"]
 type Origin = Literal["local", "remote"]
@@ -35,6 +35,7 @@ class Change:
 
     @property
     def pk(self) -> tuple[Any, ...]:
+        """The row's primary key values, in key order."""
         return values_of(self.key)
 
 
@@ -46,6 +47,28 @@ class SyncResult:
     applied: int = 0  # remote changes that won and were written to the tables
     superseded: int = 0  # remote changes recorded in history only, because the local row was newer
     held: list[str] = field(default_factory=list)  # peer replica ids whose changes wait for a local schema change
+
+
+@dataclass(frozen=True)
+class Usage:
+    """
+    What a Sync has used of S3 that AWS charges for, since it was created: requests, and the bytes of the objects
+    read. It has no prices: AWS's differ by region and change. The notifications (SNS, SQS and DynamoDB) are not
+    counted.
+
+    A request that S3 refused is counted (AWS charges for it), one that got no answer (e.g. offline) is not.
+    """
+
+    uploads: int = 0  # objects written (PutObject requests)
+    uploaded_bytes: int = 0  # their size, as sent (compressed)
+    downloads: int = 0  # objects read (GetObject requests)
+    downloaded_bytes: int = 0  # their size, as received: what data transfer out of AWS is charged for
+    tier1_requests: int = 0  # requests AWS prices as "tier 1": the uploads, and the bucket listings
+    tier2_requests: int = 0  # requests AWS prices as "tier 2": the downloads, and the checks of what was written
+
+    def __add__(self, other: Self) -> Self:
+        """The usage of both, e.g. of a Sync and the one that replaced it."""
+        return type(self)(*(mine + theirs for mine, theirs in zip(astuple(self), astuple(other), strict=True)))
 
 
 class DSQLiteError(Exception):
@@ -64,7 +87,7 @@ class HistoryError(DSQLiteError):
     """A requested historical state does not exist."""
 
 
-REAL_KEY = "a REAL primary key value cannot be synced"
+REAL_KEY = "a REAL primary key value cannot be synced"  # the message wherever one is refused: in Python and in the triggers
 
 
 def key_of(values: tuple[Any, ...]) -> str:
@@ -88,7 +111,7 @@ def key_of(values: tuple[Any, ...]) -> str:
 
 
 def values_of(key: str) -> tuple[Any, ...]:
-    """The primary key values of a key."""
+    """The primary key values of a key (the reverse of key_of())."""
     values: list[Any] = []
     for part in key.split(","):
         letter, content = part[0], part[1:]

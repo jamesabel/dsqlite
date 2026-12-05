@@ -1,0 +1,27 @@
+"""
+A distributed "todo" list: a system tray application whose items are shared by every computer that runs it against
+the same S3 bucket.
+
+The list is an ordinary local SQLite table. dsqlite syncs it in the background, so the application only ever reads
+and writes the local database, and it works offline. Run it on each computer, from the root of the repository, and
+give each the same bucket and list name in its preferences:
+
+    uv run --group example python -m example.todo
+
+The preferences (asked for on the first run, then under Preferences) are kept with the pref library. Logging is done
+with Balsa, to a log file: as a GUI application it writes nothing to stdout or stderr.
+
+The modules, from the data outwards:
+
+- ``constants``: the application's name and what it syncs
+- ``times``: timestamps as stored and as shown
+- ``store``: the todo table (plain msqlite, nothing about syncing)
+- ``preferences``: the stored preferences and the default database file
+- ``session``: the local database and its ``dsqlite.Sync``, which is all the syncing there is
+- ``bucket``: recognizing a missing S3 bucket and creating it
+- ``logs``: logging with Balsa
+- ``usage``: what the syncing has used of AWS, and an estimate of its cost
+- ``widgets``: what the user interface shares (a read-only table, a form dialog)
+- ``dialogs``, ``usage_tab`` and ``window``: the user interface
+- ``app``: the application and its system tray icon
+"""

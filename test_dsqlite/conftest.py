@@ -18,6 +18,8 @@ if os.environ["AWSIMPLE_USE_MOTO_MOCK"] == "1":
 import pytest
 from awsimple import AWSAccess, S3Access, is_mock
 
+from . import helpers
+
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
 @pytest.fixture(scope="session", autouse=True)
@@ -44,3 +46,18 @@ def bucket() -> str:
     name = f"dsqlite-test-{uuid.uuid4().hex}"
     S3Access(name).create_bucket()
     return name
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+@pytest.fixture(autouse=True)
+def close_databases() -> Iterator[None]:
+    """Close the databases a test made with helpers.make_database(), whether it passed or not."""
+    yield
+    helpers.close_databases()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+@pytest.fixture
+def thread_failure_expected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For a test in which a fault ends a Sync's background thread, as it should: the thread's exception is not reported as unhandled."""
+    monkeypatch.setattr("threading.excepthook", lambda args: None)

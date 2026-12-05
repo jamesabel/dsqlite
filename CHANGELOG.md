@@ -13,3 +13,10 @@
 - `uuid7()`: version 7 UUIDs for primary keys, on every supported Python.
 - Background sync, with push notifications between replicas through awsimple `Pub`/`Sub`.
 - `example/todo`: a distributed todo list as a PySide6 system tray application.
+
+### Performance
+
+- A write to a table with unique indexes besides its primary key searches those indexes for the rows it replaces,
+  where it read the whole table. The triggers of such tables are recreated the next time a `Sync` is created.
+- Putting triggers back on a table (after a schema change, for example) reads the table once to find the recorded
+  rows that are gone, where it read it once per recorded row.

@@ -31,6 +31,8 @@ uv run --group example python -m example.todo   # the PySide6 todo list example,
 
 - Tests set `AWSIMPLE_USE_MOTO_MOCK=1` in `test_dsqlite/conftest.py` before awsimple is imported. An autouse fixture
   fails any test that produces an error-level log record.
+- What the test modules share is in `test_dsqlite/helpers.py` (`make_database()`, whose databases an autouse fixture
+  closes, `execute()`, `rows()`, `wait_for()`, `client_error()`, `offline_error()`) and `conftest.py` (fixtures).
 - mypy's compiled extension crashes on import under a pre-release interpreter. If `uv run mypy` exits with an access
   violation, check `uv run python -VV` and recreate the venv on a released Python
   (`uv venv --clear --python <path to python 3.15.x>`).
@@ -76,7 +78,8 @@ dsqlite's tables live in the application's database, created by `db.migrate(MIGR
   gets two more pairs of triggers: BEFORE INSERT/UPDATE note the rows that have the NEW row's unique values in
   `dsqlite_replaced`, and AFTER INSERT/UPDATE, which only fire if the write happened, record them as deleted. The
   BEFORE trigger empties the table first, because a write that did not happen (`INSERT OR IGNORE`) leaves its notes
-  behind. Partial and expression unique indexes are not covered.
+  behind. Partial and expression unique indexes are not covered. The note is one indexed SELECT per unique index in
+  a UNION (`Table.replaced_select()`); joined with OR instead, SQLite reads the whole table on every write.
 - **Only the synced tables have dsqlite triggers.** `install()` drops those it no longer wants on a table and
   `remove_unsynced()` those of tables left out of `tables`. A push range with no changes of synced tables is
   finished without uploading an object.

@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS todo (
 
 @dataclass(frozen=True)
 class Item:
+    """One row of the todo table. The times are UTC, ISO 8601."""
+
     id: str
     title: str
     description: str
@@ -37,27 +39,35 @@ class TodoStore:
     """The items of the todo table."""
 
     def __init__(self, db: Database) -> None:
+        """Create the table in the database if it is not there yet."""
         self._db = db
         with db.write() as tx:
             tx.execute(SCHEMA)
 
     def items(self) -> list[Item]:
+        """Every item: the unfinished ones first, each group oldest first."""
         with self._db.read() as tx:
             rows = tx.execute("SELECT id, title, description, assignee, created, modified, finished FROM todo ORDER BY finished IS NOT NULL, created, id").fetchall()
         return [Item(*row) for row in rows]
 
     def add(self, title: str, description: str, assignee: str) -> None:
+        """Add an unfinished item."""
+        created = now()
         with self._db.write() as tx:
-            tx.execute("INSERT INTO todo VALUES (?, ?, ?, ?, ?, ?, NULL)", (str(uuid7()), title, description, assignee, now(), now()))
+            tx.execute("INSERT INTO todo VALUES (?, ?, ?, ?, ?, ?, NULL)", (str(uuid7()), title, description, assignee, created, created))
 
     def edit(self, item_id: str, title: str, description: str, assignee: str) -> None:
+        """Replace the text of an item."""
         with self._db.write() as tx:
             tx.execute("UPDATE todo SET title = ?, description = ?, assignee = ?, modified = ? WHERE id = ?", (title, description, assignee, now(), item_id))
 
     def set_finished(self, item_id: str, finished: bool) -> None:
+        """Mark an item as finished now, or as not finished."""
+        modified = now()
         with self._db.write() as tx:
-            tx.execute("UPDATE todo SET finished = ?, modified = ? WHERE id = ?", (now() if finished else None, now(), item_id))
+            tx.execute("UPDATE todo SET finished = ?, modified = ? WHERE id = ?", (modified if finished else None, modified, item_id))
 
     def delete(self, item_id: str) -> None:
+        """Delete an item."""
         with self._db.write() as tx:
             tx.execute("DELETE FROM todo WHERE id = ?", (item_id,))

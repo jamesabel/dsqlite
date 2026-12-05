@@ -214,20 +214,27 @@ class Table:
             f"        SELECT {tbl}, {key}, {STAMP_COLUMNS}, {int(op == 'delete')} FROM dsqlite_state;\n"
         )
 
-    def _note_replaced(self, *written: str) -> str:
+    def replaced_select(self, *written: str) -> str:
         """
-        The trigger body that notes the rows a write would replace: those that have the unique values of the NEW
-        row in one of the unique indexes. ``written`` are the rows (NEW, OLD) that are the written row itself.
+        A SELECT of the table name and key of the rows that a write would replace: those that have the unique values
+        of the NEW row in one of the unique indexes. ``written`` are the rows (NEW, OLD) that are the written row
+        itself, which is not replaced.
+
+        It is one SELECT per unique index, each a search of that index, in a UNION (a row found through two indexes
+        is one row). One SELECT with the indexes' conditions joined by OR would read the whole table.
         """
         key = self.key_expression("t")
-        conflicts = " OR ".join(
-            "(" + " AND ".join(f"t.{quote_identifier(c)} = NEW.{quote_identifier(c)} COLLATE {quote_identifier(collation)}" for c, collation in index) + ")" for index in self.unique
-        )
         others = " AND ".join(f"{key} IS NOT {self.key_expression(row)}" for row in written)
-        return (
-            # Every row of every table notes its own: what an earlier write noted and did not use (INSERT OR IGNORE) goes.
-            f"    DELETE FROM dsqlite_replaced;\n    INSERT INTO dsqlite_replaced (tbl, key)\n        SELECT {self.literal}, {key} FROM {self.quoted} AS t WHERE ({conflicts}) AND {others};\n"
-        )
+        selects = []
+        for index in self.unique:
+            same = " AND ".join(f"t.{quote_identifier(column)} = NEW.{quote_identifier(column)} COLLATE {quote_identifier(collation)}" for column, collation in index)
+            selects.append(f"SELECT {self.literal}, {key} FROM {self.quoted} AS t WHERE {same} AND {others}")
+        return "\n        UNION ".join(selects)
+
+    def _note_replaced(self, *written: str) -> str:
+        """The trigger body that notes the rows a write would replace (see replaced_select())."""
+        # Every row of every table notes its own: what an earlier write noted and did not use (INSERT OR IGNORE) goes.
+        return f"    DELETE FROM dsqlite_replaced;\n    INSERT INTO dsqlite_replaced (tbl, key)\n        {self.replaced_select(*written)};\n"
 
     @staticmethod
     def _log_replaced() -> str:
@@ -283,7 +290,9 @@ class Table:
         stamp = stamp_columns("s")
         set_stamp = ", ".join(f"{column} = s.{column}" for column in STAMP)
         unrecorded = f"NOT EXISTS (SELECT 1 FROM dsqlite_row AS r WHERE r.tbl = {tbl} AND r.key = {key})"
-        missing = f"r.tbl = {tbl} AND r.deleted = 0 AND NOT EXISTS (SELECT 1 FROM {table} AS t WHERE {key} = r.key)"
+        # NOT IN reads the table once for all rows. NOT EXISTS (... WHERE key = r.key) would read it once per row,
+        # since no index has the key expression.
+        missing = f"r.tbl = {tbl} AND r.deleted = 0 AND r.key NOT IN (SELECT {key} FROM {table} AS t)"
         return [
             TICK,  # one stamp for the whole baseline
             # rows that exist but were never recorded: a put, its row image, and the row's winning stamp

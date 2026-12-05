@@ -33,7 +33,7 @@ pytest.importorskip("PySide6")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # no display is needed, and no window appears
 
 from PySide6.QtGui import QIcon  # noqa: E402
-from PySide6.QtWidgets import QApplication, QDialogButtonBox, QMessageBox  # noqa: E402
+from PySide6.QtWidgets import QApplication, QCheckBox, QDialogButtonBox, QMessageBox  # noqa: E402
 
 _REPOSITORY = Path(__file__).parent.parent
 sys.path.insert(0, str(_REPOSITORY))  # the example is a package in the repository (example.todo), not an installed one
@@ -96,7 +96,6 @@ def preferences(tmp_path: Path) -> TodoPreferences:
     stored = load_preferences(tmp_path / "config")
     stored.bucket = f"dsqlite-test-{uuid.uuid4().hex}"
     stored.database_file = str(tmp_path / "todo.sqlite")
-    stored.notifications = False
     return stored
 
 
@@ -368,9 +367,8 @@ def test_preferences_dialog_requires_a_bucket_and_a_list_name_and_stores_what_wa
     assert ok.isEnabled()
     assert dialog.database_file.placeholderText() == str(default_database_file("groceries"))
     dialog.aws_profile.setText("work")
-    dialog.notifications.setChecked(True)
     dialog.accept()
-    assert (preferences.bucket, preferences.list_name, preferences.aws_profile, preferences.notifications) == ("another-bucket", "groceries", "work", True)
+    assert (preferences.bucket, preferences.list_name, preferences.aws_profile) == ("another-bucket", "groceries", "work")
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
@@ -433,3 +431,10 @@ def test_the_tray_menu_has_what_the_window_can_do(window: TodoWindow) -> None:
     assert window.isVisible()
     actions["Show / hide"].trigger()
     assert not window.isVisible()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_notifications_are_always_on_and_not_a_preference(window: TodoWindow, preferences: TodoPreferences) -> None:
+    assert window._sync._notifications is True
+    assert not hasattr(preferences, "notifications")
+    assert PreferencesDialog(None, preferences).findChildren(QCheckBox) == []

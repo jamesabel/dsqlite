@@ -27,7 +27,6 @@ and syncing restarts.
 | List name | The name of the list in the bucket, so one bucket can hold several lists (default `todo`) |
 | Database file | The local database file (default `<list name>.sqlite` in the per-user data directory, see below) |
 | AWS profile | The AWS profile to use (default: the default credentials) |
-| Notify other computers | On by default. Off uses S3 only and polls every minute, instead of also using SNS, SQS and DynamoDB |
 
 They are stored with the [pref](https://pypi.org/project/pref/) library, in `dsqlite_todo.db` in the per-user
 configuration directory (on Windows, `%LOCALAPPDATA%\<user name>\dsqlite_todo`: the application gives the local user
@@ -46,8 +45,10 @@ written), and an estimate of what they cost. The numbers are dsqlite's `Sync.usa
 of S3 Standard in us-east-1 (in `usage.py`) and leaves out storage, the free tier and the notifications (SNS, SQS
 and DynamoDB), so the AWS bill is what counts.
 
-Other computers' changes arrive within seconds through the notifications. Without one, the application looks for
-them once a minute, since every look costs S3 requests.
+The application always notifies the other computers of its changes, which uses SNS, SQS and DynamoDB as well as S3,
+so the AWS credentials need access to those too. Changes then arrive within seconds. For a notification that does
+not arrive, the application also looks for changes once a minute, and no more often since every look costs S3
+requests.
 
 ## Logging
 

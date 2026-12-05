@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from PySide6.QtWidgets import QCheckBox, QDialog, QFileDialog, QHBoxLayout, QLineEdit, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QDialog, QFileDialog, QHBoxLayout, QLineEdit, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
 
 from dsqlite import Change, Sync
 
@@ -24,8 +24,6 @@ class PreferencesDialog(FormDialog):
         self.database_file = QLineEdit(preferences.database_file)
         self.aws_profile = QLineEdit(preferences.aws_profile)
         self.aws_profile.setPlaceholderText("default credentials")
-        self.notifications = QCheckBox("Notify other computers of changes (uses SNS, SQS and DynamoDB as well as S3)")
-        self.notifications.setChecked(preferences.notifications)
         browse = QPushButton("Browse")
         browse.clicked.connect(self._browse)
         database_row = QHBoxLayout()
@@ -38,7 +36,6 @@ class PreferencesDialog(FormDialog):
         self.form.addRow("List name", self.list_name)
         self.form.addRow("Database file", database_row)
         self.form.addRow("AWS profile", self.aws_profile)
-        self.form.addRow(self.notifications)
         self.add_buttons()
         self.setMinimumWidth(560)
 
@@ -60,7 +57,6 @@ class PreferencesDialog(FormDialog):
         self._preferences.list_name = self.list_name.text().strip()
         self._preferences.database_file = self.database_file.text().strip()
         self._preferences.aws_profile = self.aws_profile.text().strip()
-        self._preferences.notifications = self.notifications.isChecked()
         super().accept()
 
 

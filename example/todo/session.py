@@ -13,7 +13,7 @@ class Session:
     """
     The local database and its sync, opened from the preferences and syncing in the background until closed.
 
-    :param preferences: which database file, bucket, list and AWS profile, and whether to use notifications
+    :param preferences: which database file, bucket, list and AWS profile
     """
 
     def __init__(self, preferences: TodoPreferences) -> None:
@@ -21,8 +21,9 @@ class Session:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db = Database(path)
         self.store = TodoStore(self.db)
-        # Everything dsqlite needs: which table to sync, and where. The poll interval covers running without notifications.
-        self.sync = Sync(self.db, preferences.bucket, preferences.list_name, [TABLE], notifications=preferences.notifications, poll_s=POLL_S, profile_name=preferences.profile_name())
+        # Everything dsqlite needs: which table to sync, and where. It notifies the other computers of each push, so
+        # they pull within seconds; the poll interval is for a notification that does not arrive.
+        self.sync = Sync(self.db, preferences.bucket, preferences.list_name, [TABLE], poll_s=POLL_S, profile_name=preferences.profile_name())
         self.sync.start()  # push local changes and pull the other computers' from now on, in the background
 
     def close(self) -> None:

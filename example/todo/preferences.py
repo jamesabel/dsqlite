@@ -25,7 +25,6 @@ class TodoPreferences(Pref):
     list_name = attrib(default="todo", type=str)  # the name of the list in the bucket, so one bucket can hold several lists
     database_file = attrib(default="", type=str)  # the local database; empty for default_database_file()
     aws_profile = attrib(default="", type=str)  # empty for the default credentials
-    notifications = attrib(default=True, type=bool, converter=bool)  # False to use S3 only and find other computers' changes by polling
 
     def database_path(self) -> Path:
         """The local database file: the one named, or the default for the list."""

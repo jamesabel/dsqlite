@@ -142,6 +142,23 @@ wheels = [
 ]
 
 [[package]]
+name = "balsa"
+version = "0.27.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "appdirs" },
+    { name = "attrs" },
+    { name = "mttkinter" },
+    { name = "python-dateutil" },
+    { name = "tobool" },
+    { name = "yasf" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/84/be/76228f7d13346a437c803c24e224f1793d2dca5fa7646ecc500ddd2dd8a3/balsa-0.27.0.tar.gz", hash = "sha256:f4c5403b27f2950b09bc6eb71b90d5f3583e83601bc599663c9cf612e27338c5", size = 297447, upload-time = "2026-11-24T02:19:02.586Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a9/02/73921570bb013e2e526054b94f00a4315be6978d97fa39b1133e448649a7/balsa-0.27.0-py3-none-any.whl", hash = "sha256:ee0a41b62c25b570d0368fa89c6a10f8f742b327932959a8908fb6f2e7086681", size = 19759, upload-time = "2026-11-24T02:19:01.288Z" },
+]
+
+[[package]]
 name = "boto3"
 version = "1.44.18"
 source = { registry = "https://pypi.org/simple" }
@@ -636,7 +653,9 @@ dev = [
     { name = "ruff" },
 ]
 example = [
+    { name = "balsa" },
     { name = "ismain" },
+    { name = "platformdirs" },
     { name = "pref" },
     { name = "pyside6-essentials" },
 ]
@@ -656,7 +675,9 @@ dev = [
     { name = "ruff" },
 ]
 example = [
+    { name = "balsa", specifier = ">=0.27.0" },
     { name = "ismain", specifier = ">=0.0.4" },
+    { name = "platformdirs", specifier = ">=4.14.9" },
     { name = "pref", specifier = ">=0.5.0" },
     { name = "pyside6-essentials", specifier = ">=6.12.1" },
 ]
@@ -962,6 +983,12 @@ sdist = { url = "https://files.pythonhosted.org/packages/9e/17/8620eee99cc165792
 wheels = [
     { url = "https://files.pythonhosted.org/packages/4c/34/52eb33ab42954e3c891a85a68bea84b51536fea3645f3fb9c08fee844cb0/msqlite-1.3.0-py3-none-any.whl", hash = "sha256:bc232318cf3afe80a3a865ce3c77d3620e34b974eb9b0d2262911f68b0ac5d8c", size = 29429, upload-time = "2026-11-29T06:05:54.04Z" },
 ]
+
+[[package]]
+name = "mttkinter"
+version = "0.6.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/f0/2e/3971fdb577794590a1966a76d2650959ae559689d7ccfa975a344ffea7a7/mttkinter-0.6.1.tar.gz", hash = "sha256:b3c2801d39d7b8d554d639467826f103e85c387cd805cbb0d0f41b3e735f2abd", size = 4763, upload-time = "2018-03-09T09:50:36.54Z" }
 
 [[package]]
 name = "mypy"

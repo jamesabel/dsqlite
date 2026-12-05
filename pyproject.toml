@@ -42,11 +42,14 @@ dev = [
     "ruff",
     "mypy",
 ]
-# For example/todo.py; install with `uv sync --group example` (not --no-build).
-# Built from source: sqlitedict (needed by pref) publishes no wheel. It is pure Python and builds with a plain install
-# (verified on Windows, Python 3.15, 2026-12-02). Revisit if a wheel appears.
+# For the example/todo package; install with `uv sync --group example` (not --no-build).
+# Built from source: sqlitedict (needed by pref) and mttkinter (needed by balsa) publish no wheel. Both are pure Python
+# and build with a plain install (verified on Windows, Python 3.15: sqlitedict 2026-12-02, mttkinter 2026-12-05).
+# Revisit if a wheel appears.
 example = [
+    "balsa>=0.27.0",
     "ismain>=0.0.4",
+    "platformdirs>=4.14.9",
     "pref>=0.5.0",
     "pyside6-essentials>=6.12.1",
 ]

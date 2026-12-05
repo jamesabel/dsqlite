@@ -330,3 +330,146 @@ def test_a_real_primary_key_value_is_refused(tmp_path: Path) -> None:
     with pytest.raises(TableError, match="REAL primary key"):  # found when the triggers are put back
         Local(db, ["things"])
     db.close()
+
+
+UNIQUE_SCHEMA = "CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT UNIQUE, first TEXT COLLATE NOCASE, last TEXT, UNIQUE (first, last))"
+
+
+def make_users(tmp_path: Path) -> tuple[Database, Local]:
+    db = Database(tmp_path / "users.sqlite")
+    with db.write() as tx:
+        tx.execute(UNIQUE_SCHEMA)
+    return db, Local(db, ["users"])
+
+
+def live_keys(db: Database) -> list[str]:
+    """The keys dsqlite holds as existing rows."""
+    with db.read() as tx:
+        return [str(row[0]) for row in tx.execute("SELECT key FROM dsqlite_row WHERE deleted = 0 ORDER BY key").fetchall()]
+
+
+def table_keys(db: Database, table: str = "users") -> list[str]:
+    """The keys of the rows that are in the table."""
+    with db.read() as tx:
+        return sorted(key_of((row[0],)) for row in tx.execute(f"SELECT id FROM {table}").fetchall())
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "INSERT OR REPLACE INTO users VALUES ('b', 'a@x', 'Bob', 'B')",  # the email of a
+        "REPLACE INTO users VALUES ('b', 'b@x', 'ANN', 'A')",  # the name of a: two columns, one compared without case
+        "UPDATE OR REPLACE users SET email = 'a@x' WHERE id = 'c'",
+        "INSERT OR REPLACE INTO users VALUES ('b', 'a@x', 'cy', 'C')",  # the email of a and the name of c
+    ],
+)
+def test_a_row_deleted_by_a_replace_is_recorded_as_deleted(tmp_path: Path, statement: str) -> None:
+    db, local = make_users(tmp_path)
+    with db.write() as tx:
+        tx.execute("INSERT INTO users VALUES ('a', 'a@x', 'Ann', 'A')")
+        tx.execute("INSERT INTO users VALUES ('c', 'c@x', 'Cy', 'C')")
+    with db.write() as tx:
+        tx.execute(statement)
+    assert live_keys(db) == table_keys(db)  # what dsqlite holds as existing is what exists
+    assert key_of(("a",)) not in table_keys(db)
+    history = local.history("users", "a")
+    assert [change.op for change in history] == ["put", "delete"]
+    assert history[1].origin == "local"
+    with db.read() as tx:
+        assert tx.execute("SELECT COUNT(*) FROM dsqlite_replaced").fetchone()[0] == 0
+    db.close()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_replace_of_the_same_row_and_writes_that_replace_nothing_record_no_delete(tmp_path: Path) -> None:
+    db, local = make_users(tmp_path)
+    with db.write() as tx:
+        tx.execute("INSERT INTO users VALUES ('a', 'a@x', 'Ann', 'A')")
+        tx.execute("INSERT INTO users VALUES ('c', NULL, NULL, NULL)")
+    with db.write() as tx:
+        tx.execute("INSERT OR REPLACE INTO users VALUES ('a', 'a@x', 'Ann', 'A2')")  # the same row again
+        tx.execute("INSERT OR IGNORE INTO users VALUES ('b', 'a@x', 'Bob', 'B')")  # not written, so a is still there
+        tx.execute("INSERT INTO users VALUES ('d', NULL, NULL, NULL)")  # NULL is not the unique value of c
+        tx.execute("UPDATE users SET last = 'A3' WHERE id = 'a'")
+        tx.execute("UPDATE OR REPLACE users SET id = 'e' WHERE id = 'd'")  # a new key, nothing replaced
+    with pytest.raises(sqlite3.IntegrityError), db.write() as tx:
+        tx.execute("INSERT INTO users VALUES ('f', 'a@x', 'Fay', 'F')")  # refused
+    assert table_keys(db) == live_keys(db) == sorted(key_of((pk,)) for pk in ("a", "c", "e"))
+    assert [change.op for change in local.history("users", "a")] == ["put", "put", "put"]
+    assert [change.op for change in local.history("users", "c")] == ["put"]
+    assert [change.op for change in local.history("users", "d")] == ["put", "delete"]  # the old key of e
+    assert local.history("users", "b") == local.history("users", "f") == []
+    db.close()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_replace_triggers_are_only_on_tables_with_unique_indexes_and_follow_them(tmp_path: Path) -> None:
+    def trigger_names(db: Database) -> set[str]:
+        with db.read() as tx:
+            return {str(row[0]) for row in tx.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall()}
+
+    plain = {f"dsqlite_users_{suffix}" for suffix in ("insert", "update", "rekey", "delete")}
+    replace = {f"dsqlite_users_{suffix}" for suffix in ("replace_insert", "replace_update", "replaced_insert", "replaced_update")}
+    db = Database(tmp_path / "users.sqlite")
+    with db.write() as tx:
+        tx.execute("CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT)")
+    Local(db, ["users"])
+    assert trigger_names(db) == plain
+    with db.write() as tx:
+        tx.execute("CREATE UNIQUE INDEX users_email ON users (email)")
+    Local(db, ["users"])
+    assert trigger_names(db) == plain | replace
+    with db.write() as tx:
+        tx.execute("DROP INDEX users_email")
+        tx.execute("CREATE UNIQUE INDEX users_partial ON users (email) WHERE email IS NOT NULL")  # not covered
+        tx.execute("CREATE UNIQUE INDEX users_expression ON users (lower(email))")  # not covered
+    Local(db, ["users"])
+    assert trigger_names(db) == plain
+    db.close()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_table_that_is_not_synced_any_more_loses_its_triggers_and_is_not_recorded(tmp_path: Path) -> None:
+    db = Database(tmp_path / "two.sqlite")
+    with db.write() as tx:
+        tx.execute("CREATE TABLE kept (id TEXT PRIMARY KEY)")
+        tx.execute("CREATE TABLE dropped (id TEXT PRIMARY KEY, u TEXT UNIQUE)")
+        tx.execute("CREATE TRIGGER app_trigger AFTER INSERT ON dropped BEGIN SELECT 1; END")
+    both = Local(db, ["kept", "dropped"])
+    with db.write() as tx:
+        tx.execute("INSERT INTO dropped VALUES ('a', 'x')")
+    assert len(both.history("dropped", "a")) == 1
+    local = Local(db, ["kept"])
+    with db.read() as tx:
+        triggers = {str(row[0]): str(row[1]) for row in tx.execute("SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger'").fetchall()}
+    assert set(triggers.values()) == {"kept", "dropped"}
+    assert [name for name, table in triggers.items() if table == "dropped"] == ["app_trigger"]  # the application's own stays
+    with db.write() as tx:
+        tx.execute("INSERT INTO dropped VALUES ('b', 'y')")
+        count = tx.execute("SELECT COUNT(*) FROM dsqlite_change WHERE tbl = 'dropped'").fetchone()[0]
+    assert count == 1  # the write before, and not this one
+    # What was recorded of the table is a range to push that holds nothing to upload.
+    assert local.start_push() == (1, 1)
+    assert local.local_changes(1, 1) == []
+    local.finish_push(1, uploaded=False)
+    assert local.start_push() is None
+    assert local.objects_since_snapshot() == 0
+    db.close()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_change_objects_are_counted_towards_the_next_snapshot_in_the_database(tmp_path: Path) -> None:
+    db, local = make(tmp_path)
+    with db.write() as tx:
+        tx.execute("INSERT INTO files (path) VALUES ('a')")
+    first_last = local.start_push()
+    assert first_last is not None
+    local.finish_push(first_last[1])
+    local.apply([], {"peer": 1}, objects=1)
+    local.apply([], {"peer": 2})  # a snapshot is not a change object
+    assert local.objects_since_snapshot() == 2
+    assert Local(db, ["files"]).objects_since_snapshot() == 2  # kept in the database, not in the object
+    local.snapshot_uploaded()
+    assert local.objects_since_snapshot() == 0
+    db.close()

@@ -6,6 +6,9 @@ The bucket: object layout, the wire format, and write-once puts.
     <name>/snapshots/<time ns>-<replica id>.json.gz     full state, for starting a new replica
 
 Every object is written once and never changed or deleted.
+
+An object is gzipped JSON: ``format`` (FORMAT), ``kind`` ("replica", "changes" or "snapshot"), ``replica`` (the
+replica that wrote it) and what the kind needs. A change in it is the dict of to_wire().
 """
 
 import gzip
@@ -14,9 +17,9 @@ import threading
 import time
 from typing import Any
 
-from awsimple import S3Access, S3ObjectAlreadyExists
+from awsimple import S3Access, S3ObjectAlreadyExists, S3RequestTier
 
-from ._types import Change, DSQLiteError, Stamp
+from ._types import Change, DSQLiteError, Stamp, Usage
 
 FORMAT = 1
 SUFFIX = ".json.gz"
@@ -33,11 +36,16 @@ class FormatError(DSQLiteError):
     """A bucket object was written by a newer dsqlite than this one."""
 
 
+# the wire format
+
+
 def dump(payload: dict[str, Any]) -> bytes:
+    """The bytes of a bucket object. The same payload always gives the same bytes, so a repeated push writes the same object."""
     return gzip.compress(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(), mtime=0)
 
 
 def load(data: bytes) -> dict[str, Any]:
+    """The payload of a bucket object. Raises FormatError if a newer dsqlite wrote it."""
     payload: dict[str, Any] = json.loads(gzip.decompress(data))
     if payload["format"] > FORMAT:
         raise FormatError(f"object format {payload['format']} is newer than this dsqlite understands ({FORMAT})")
@@ -54,23 +62,45 @@ def _encode(value: Any) -> Any:
 
 
 def _decode(value: Any) -> Any:
+    """The row value of its JSON form (see _encode())."""
     if isinstance(value, dict):
         return bytes.fromhex(value["$blob"]) if "$blob" in value else float(value["$real"])
     return value
 
 
 def to_wire(change: Change) -> dict[str, Any]:
+    """A change as it is in a bucket object: table, key, op, the stamp's wall_ms, counter and replica, and the row image."""
     row = None if change.row is None else {column: _encode(value) for column, value in change.row.items()}
     return {"t": change.table, "k": change.key, "o": change.op, "w": change.stamp.wall_ms, "c": change.stamp.counter, "r": change.stamp.replica, "i": row}
 
 
 def from_wire(wire: dict[str, Any]) -> Change:
+    """The change of its wire form (see to_wire())."""
     row = None if wire["i"] is None else {column: _decode(value) for column, value in wire["i"].items()}
     return Change(table=wire["t"], key=wire["k"], op=wire["o"], stamp=Stamp(wire["w"], wire["c"], wire["r"]), row=row)
 
 
+def _payload(kind: str, replica: str, changes: list[Change] | None = None, **fields: Any) -> dict[str, Any]:
+    """The payload of an object of a kind, written by a replica, with its changes (if it has any) in wire form."""
+    payload: dict[str, Any] = {"format": FORMAT, "kind": kind, "replica": replica, **fields}
+    if changes is not None:
+        payload["changes"] = [to_wire(change) for change in changes]
+    return payload
+
+
+def _changes(payload: dict[str, Any]) -> list[Change]:
+    """The changes of a "changes" or "snapshot" payload."""
+    return [from_wire(wire) for wire in payload["changes"]]
+
+
 class Bucket:
-    """One database's objects in an S3 bucket."""
+    """
+    One database's objects in an S3 bucket.
+
+    :param bucket: the S3 bucket
+    :param name: the name of the database in the bucket, which starts the key of each of its objects
+    :param aws: keyword arguments for awsimple's S3Access (profile, credentials, region)
+    """
 
     def __init__(self, bucket: str, name: str, aws: dict[str, Any]) -> None:
         if not name or "/" in name:
@@ -79,60 +109,114 @@ class Bucket:
         self._name = name
         self._aws = aws
         self._thread = threading.local()  # awsimple wants one S3Access per thread
+        self._lock = threading.Lock()  # guards what usage() reads, which every thread adds to
+        self._accesses: list[S3Access] = []  # the S3Access of every thread, each of which counts its requests
+        self._uploaded_bytes = 0
 
     @property
     def s3(self) -> S3Access:
+        """This thread's S3Access."""
         try:
             s3: S3Access = self._thread.s3
         except AttributeError:
             s3 = self._thread.s3 = S3Access(self._bucket, **self._aws)
+            with self._lock:
+                self._accesses.append(s3)
         return s3
+
+    # keys
+
+    def _prefix(self, kind: str) -> str:
+        """The start of the keys of this database's objects of a kind: "replicas", "changes" or "snapshots"."""
+        return f"{self._name}/{kind}/"
+
+    def _changes_key(self, replica: str, seq: int) -> str:
+        """The key of the change object of a replica that starts with a seq. The seq is zero-padded, so the keys list in seq order."""
+        return f"{self._prefix('changes')}{replica}/{seq:020d}{SUFFIX}"
+
+    # reading and writing objects
+
+    def _get(self, key: str) -> dict[str, Any]:
+        """The payload of an object."""
+        return load(self.s3.read_bytes(key))
 
     def _put_once(self, key: str, payload: dict[str, Any]) -> None:
         """Write an object that must not exist yet, or must already hold exactly this payload (a repeated push)."""
+        data = dump(payload)
         try:
-            self.s3.write_bytes(dump(payload), key, overwrite=False)
+            self.s3.write_bytes(data, key, overwrite=False)
         except S3ObjectAlreadyExists:
-            if load(self.s3.read_bytes(key)) != load(dump(payload)):
+            if self._get(key) != load(data):
                 raise ReplicaIdConflictError(f"s3://{self._bucket}/{key} already exists with different content") from None
+        with self._lock:
+            self._uploaded_bytes += len(data)  # sent in either case
 
-    def _changes_key(self, replica: str, seq: int) -> str:
-        return f"{self._name}/changes/{replica}/{seq:020d}{SUFFIX}"
+    # replicas
 
     def register(self, replica: str) -> None:
-        self._put_once(f"{self._name}/replicas/{replica}{SUFFIX}", {"format": FORMAT, "kind": "replica", "replica": replica})
+        """Record a replica in the bucket, which is how the others find its changes."""
+        self._put_once(f"{self._prefix('replicas')}{replica}{SUFFIX}", _payload("replica", replica))
 
     def replicas(self) -> list[str]:
-        prefix = f"{self._name}/replicas/"
+        """The ids of the replicas that have registered."""
+        prefix = self._prefix("replicas")
         return [key.removeprefix(prefix).removesuffix(SUFFIX) for key in self.s3.keys(prefix)]
 
+    # changes
+
     def put_changes(self, replica: str, first_seq: int, last_seq: int, changes: list[Change]) -> str:
+        """Write one push: a replica's changes of a seq range. Returns the object's key."""
         # Named by the first seq: two databases wrongly sharing a replica id both continue from the same seq, so
         # the second to push meets the first one's object and the conflict is detected.
         key = self._changes_key(replica, first_seq)
-        payload = {"format": FORMAT, "kind": "changes", "replica": replica, "first_seq": first_seq, "last_seq": last_seq, "changes": [to_wire(change) for change in changes]}
-        self._put_once(key, payload)
+        self._put_once(key, _payload("changes", replica, changes, first_seq=first_seq, last_seq=last_seq))
         return key
 
     def changes_after(self, replica: str, last_seq: int) -> list[str]:
         """The keys of a replica's change objects that start after a seq, in order."""
-        keys: list[str] = self.s3.keys(f"{self._name}/changes/{replica}/", start_after=self._changes_key(replica, last_seq))
+        keys: list[str] = self.s3.keys(f"{self._prefix('changes')}{replica}/", start_after=self._changes_key(replica, last_seq))
         return keys
 
     def get_changes(self, key: str) -> tuple[list[Change], int]:
         """The changes of a change object, and the seq of its last one."""
-        payload = load(self.s3.read_bytes(key))
-        return [from_wire(wire) for wire in payload["changes"]], int(payload["last_seq"])
+        payload = self._get(key)
+        return _changes(payload), int(payload["last_seq"])
+
+    # snapshots
 
     def put_snapshot(self, replica: str, changes: list[Change], positions: dict[str, int]) -> str:
-        key = f"{self._name}/snapshots/{time.time_ns():020d}-{replica}{SUFFIX}"
-        payload = {"format": FORMAT, "kind": "snapshot", "replica": replica, "positions": positions, "changes": [to_wire(change) for change in changes]}
-        self._put_once(key, payload)
+        """
+        Write a snapshot: the current state of every row as changes, and the position in each replica's changes that
+        the state includes. Returns the object's key, which starts with the time so that the newest lists last.
+        """
+        key = f"{self._prefix('snapshots')}{time.time_ns():020d}-{replica}{SUFFIX}"
+        self._put_once(key, _payload("snapshot", replica, changes, positions=positions))
         return key
 
     def latest_snapshot(self) -> tuple[list[Change], dict[str, int]] | None:
-        keys = self.s3.keys(f"{self._name}/snapshots/")
+        """The changes and positions of the newest snapshot (see put_snapshot()), or None if there is no snapshot."""
+        keys = self.s3.keys(self._prefix("snapshots"))
         if not keys:
             return None
-        payload = load(self.s3.read_bytes(keys[-1]))
-        return [from_wire(wire) for wire in payload["changes"]], {str(replica): int(seq) for replica, seq in payload["positions"].items()}
+        payload = self._get(keys[-1])
+        return _changes(payload), {str(replica): int(seq) for replica, seq in payload["positions"].items()}
+
+    # usage
+
+    def usage(self) -> Usage:
+        """What every thread has used of S3 through this Bucket (see Usage)."""
+        with self._lock:
+            accesses = list(self._accesses)
+            uploaded_bytes = self._uploaded_bytes
+        tiers = {S3RequestTier.tier1: 0, S3RequestTier.tier2: 0, S3RequestTier.free: 0}
+        for s3 in accesses:
+            for (tier, _storage_class), count in s3.usage.get_tier_counts().items():
+                tiers[tier] += count
+        return Usage(
+            uploads=sum(s3.usage.get_request_count("PutObject") for s3 in accesses),
+            uploaded_bytes=uploaded_bytes,
+            downloads=sum(s3.usage.get_request_count("GetObject") for s3 in accesses),
+            downloaded_bytes=sum(s3.usage.get_download_size() for s3 in accesses),
+            tier1_requests=tiers[S3RequestTier.tier1],
+            tier2_requests=tiers[S3RequestTier.tier2],
+        )

@@ -4,13 +4,14 @@ A system tray application (PySide6) whose todo items are shared by every compute
 S3 bucket. Each item has a title, description, assignee, and created, modified and finished dates.
 
 ```
-uv run --group example python example/todo.py
+uv run --group example python -m example.todo
 ```
 
-Run it on each computer. The first run asks for the preferences; give every computer the same bucket and list
-name. The bucket must already exist, and AWS credentials must be configured. An item added, edited, finished or
-deleted on one computer appears on the others within a few seconds, and the application keeps working offline:
-changes sync when the bucket is reachable again.
+Run it from the root of the repository, on each computer. The first run asks for the preferences; give every computer the same bucket and list
+name. AWS credentials must be configured. If the bucket does not exist, the application asks whether to create it
+(in the region of the AWS profile), and says why if that fails, for example because the name is taken by another
+AWS account. An item added, edited, finished or deleted on one computer appears on the others within a few seconds,
+and the application keeps working offline: changes sync when the bucket is reachable again.
 
 Closing the window leaves the application in the system tray; click the tray icon to show it again, and use the
 tray menu to quit.
@@ -24,17 +25,59 @@ and syncing restarts.
 |---|---|
 | S3 bucket | The bucket (required) |
 | List name | The name of the list in the bucket, so one bucket can hold several lists (default `todo`) |
-| Database file | The local database file (default `~/.dsqlite_todo/<list name>.sqlite`) |
+| Database file | The local database file (default `<list name>.sqlite` in the per-user data directory, see below) |
 | AWS profile | The AWS profile to use (default: the default credentials) |
-| Notify other computers | On by default. Off uses S3 only and polls every 10 seconds, instead of also using SNS, SQS and DynamoDB |
+| Notify other computers | On by default. Off uses S3 only and polls every minute, instead of also using SNS, SQS and DynamoDB |
 
 They are stored with the [pref](https://pypi.org/project/pref/) library, in `dsqlite_todo.db` in the per-user
-configuration directory (on Windows, `%LOCALAPPDATA%\abel\dsqlite_todo`).
+configuration directory (on Windows, `%LOCALAPPDATA%\<user name>\dsqlite_todo`: the application gives the local user
+name where the platform's directories have an author level).
+
+The default database file is in the per-user data directory that
+[platformdirs](https://pypi.org/project/platformdirs/) gives for the application: on Windows
+`%LOCALAPPDATA%\<user name>\dsqlite_todo`, on macOS `~/Library/Application Support/dsqlite_todo`, and on Linux
+`~/.local/share/dsqlite_todo` (or under `$XDG_DATA_HOME`).
+
+## AWS usage
+
+The **AWS usage** tab shows what this computer's syncing has used of S3 since the application was started: the
+number and size of the uploads and downloads, the other requests (bucket listings and the checks of what was
+written), and an estimate of what they cost. The numbers are dsqlite's `Sync.usage`; the estimate uses list prices
+of S3 Standard in us-east-1 (in `usage.py`) and leaves out storage, the free tier and the notifications (SNS, SQS
+and DynamoDB), so the AWS bill is what counts.
+
+Other computers' changes arrive within seconds through the notifications. Without one, the application looks for
+them once a minute, since every look costs S3 requests.
+
+## Logging
+
+The application logs with [Balsa](https://pypi.org/project/balsa/) to `dsqlite_todo.log` in the per-user log
+directory (on Windows, `%LOCALAPPDATA%\<user name>\dsqlite_todo\Logs`). As a GUI application it writes nothing to stdout or
+stderr: what would go there, including Qt's own messages and uncaught exceptions, goes to the log, and Balsa shows
+an error in a dialog box.
+
+## The code
+
+The application is the package `example/todo`:
+
+| Module | What is in it |
+|---|---|
+| `constants.py` | The application's name and the synced table |
+| `times.py` | Timestamps as stored (UTC) and as shown (local time) |
+| `store.py` | `TodoStore`, the todo table: plain msqlite |
+| `preferences.py` | `TodoPreferences` and the default database file |
+| `session.py` | `Session`: the local database and its `dsqlite.Sync` |
+| `bucket.py` | Recognizing a missing bucket, and creating it |
+| `logs.py` | Logging with Balsa |
+| `usage.py` | The AWS usage as rows of numbers, sizes and estimated costs |
+| `widgets.py` | What the user interface shares: a read-only table and a form dialog |
+| `dialogs.py`, `usage_tab.py`, `window.py` | The user interface |
+| `app.py`, `__main__.py` | The application and its system tray icon |
 
 ## What it shows
 
-- `TodoStore` is plain msqlite code with no reference to dsqlite. Syncing is added by the `Sync(...)` and
-  `sync.start()` lines in `Session`.
+- `TodoStore` (`store.py`) is plain msqlite code with no reference to dsqlite. Syncing is added by the `Sync(...)`
+  and `sync.start()` lines in `Session` (`session.py`).
 - The window shows other computers' changes simply by rereading the local table on a timer.
 - Items use a version 7 UUID primary key (`dsqlite.uuid7()`), so items created on different computers never collide.
 - **History** lists every recorded write of the selected item, from any computer, and restores an earlier state.

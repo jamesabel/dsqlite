@@ -654,6 +654,7 @@ dev = [
 ]
 example = [
     { name = "balsa" },
+    { name = "humanize" },
     { name = "ismain" },
     { name = "platformdirs" },
     { name = "pref" },
@@ -676,6 +677,7 @@ dev = [
 ]
 example = [
     { name = "balsa", specifier = ">=0.27.0" },
+    { name = "humanize", specifier = ">=4.17.0" },
     { name = "ismain", specifier = ">=0.0.4" },
     { name = "platformdirs", specifier = ">=4.14.9" },
     { name = "pref", specifier = ">=0.5.0" },
@@ -693,6 +695,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/eb/6b/b4f49613e72cec44a262dba8d7569a0c605b53ccd93251e53b7027bb79d5/hashy-0.15.2.tar.gz", hash = "sha256:e7476ee4dc3a87f07ac76ec1701b15a46051b51dadf56bdafc5766bd183f9033", size = 32277, upload-time = "2026-11-20T08:01:05.436Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/45/83/bfaf66dd2aafa840b741be1b453dcb19e96b4934a6c3cf7fa36bbdd8abc1/hashy-0.15.2-py3-none-any.whl", hash = "sha256:2a7b5774d65a8e972fa10f35008ef8c3deaf1a4a289b18a0221ba7bfd96a176e", size = 19634, upload-time = "2026-11-20T08:01:04.329Z" },
+]
+
+[[package]]
+name = "humanize"
+version = "4.17.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/d0/a7/5391f6db94bf16289ca63ce2632eef2eba7b9991e701016ac66f04539d47/humanize-4.17.0.tar.gz", hash = "sha256:1d6a36c453dbfbb3f0b34601d2e0b4ce5d48d780305cd45714843f0068fde6ac", size = 90688, upload-time = "2026-11-12T12:33:34.37Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/0c/74/bb970f876202aa0e8c4a1e9904f0b3482e73c752512962b7e957091d5acf/humanize-4.17.0-py3-none-any.whl", hash = "sha256:02d0899527760efe18011944f882df4970943b4cdff7b5a0ba7fed43a576ef98", size = 133715, upload-time = "2026-11-12T12:33:32.955Z" },
 ]
 
 [[package]]

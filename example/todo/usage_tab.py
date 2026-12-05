@@ -1,5 +1,6 @@
 """The "AWS usage" tab: what the syncing has done and what the bucket holds, with their size and estimated cost."""
 
+from PySide6.QtGui import QShowEvent
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from dsqlite import Stored, Usage
@@ -26,16 +27,24 @@ class UsageTab(QWidget):
         layout = QVBoxLayout(self)
         layout.addWidget(self._table)
         layout.addWidget(note)
+        self._fit_names = True  # make the first column as wide as the names of the rows, unless the user's widths are restored
         self.show_usage(Usage())
-        self._table.resizeColumnToContents(0)  # the names of the rows, in full, until the user's widths are restored
+
+    def showEvent(self, event: QShowEvent) -> None:
+        """The tab is shown: the first time, fit the first column to the names of the rows, which only now have their final font."""
+        super().showEvent(event)
+        if self._fit_names:
+            self._fit_names = False
+            self._table.resizeColumnToContents(0)
 
     def saved_columns(self) -> str:
         """The widths of the table's columns, to keep in the preferences."""
         return saved_columns(self._table)
 
     def restore_columns(self, saved: str) -> None:
-        """Give the table's columns the widths that were saved."""
+        """Give the table's columns the widths that were saved, if any were: the user's widths are then kept as they are."""
         restore_columns(self._table, saved)
+        self._fit_names = self._fit_names and not saved
 
     def show_usage(self, usage: Usage, stored: Stored | None = None) -> None:
         """Show this usage and what the bucket holds (None if not measured yet), if they are not what is shown already."""

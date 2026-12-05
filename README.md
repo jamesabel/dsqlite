@@ -1,5 +1,8 @@
 ![Tests](https://github.com/jamesabel/dsqlite/actions/workflows/tests.yml/badge.svg)
 ![Coverage](https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/jamesabel/0aa11c6523cdc90977793abbd030afdd/raw/coverage.json)
+![Publish to PyPI](https://github.com/jamesabel/dsqlite/actions/workflows/publish.yml/badge.svg)
+![PyPI downloads](https://img.shields.io/pypi/dm/dsqlite)
+![Python versions](https://img.shields.io/pypi/pyversions/dsqlite)
 ![License](https://img.shields.io/github/license/jamesabel/dsqlite)
 
 # dsqlite
@@ -89,6 +92,11 @@ Credentials come from the usual AWS configuration, or pass `profile_name`, `aws_
 
 `sync.wake()` asks the background thread to sync now instead of at its next poll, for a "sync now" button. It
 returns at once.
+
+`sync.status` says how the background syncing is doing, for a status line: whether it is running and syncing right
+now, when it last synced and what made it sync then (its start, the poll interval, a notification, a local change
+or `wake()`), whether local changes are waiting to be pushed, and what the problem is if there is one (offline or
+refused for now, which is retried, or the fault that stopped it).
 
 ## Usage and cost
 

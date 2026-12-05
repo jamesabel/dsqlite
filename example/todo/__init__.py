@@ -14,7 +14,7 @@ with Balsa, to a log file: as a GUI application it writes nothing to stdout or s
 The modules, from the data outwards:
 
 - ``constants``: the application's name and what it syncs
-- ``times``: timestamps as stored and as shown
+- ``times``: times as stored, and as shown in words with humanize
 - ``store``: the todo table (plain msqlite, nothing about syncing)
 - ``preferences``: the stored preferences and the default database file
 - ``session``: the local database and its ``dsqlite.Sync``, which is all the syncing there is
@@ -22,6 +22,7 @@ The modules, from the data outwards:
 - ``logs``: logging with Balsa
 - ``instance``: one running instance per user, which a second start shows
 - ``storage``: what the list holds in the bucket, measured in the background
+- ``status``: how the syncing is doing, in words, for the status line
 - ``usage``: what the syncing has used of AWS and what the bucket holds, and an estimate of their cost
 - ``widgets``: what the user interface shares (a read-only table, a form dialog, saving and restoring where things are)
 - ``dialogs``, ``usage_tab`` and ``window``: the user interface

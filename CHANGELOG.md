@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-05)
 
 ### Added
 
@@ -10,6 +10,7 @@
 - Snapshots, for starting a new replica without replaying every change.
 - `history()` and `restore()` for the past states of a row.
 - `Sync.usage`: the S3 requests and bytes a `Sync` has used, which is what AWS charges for.
+- `Sync.status`: how the background syncing is doing, for showing to a user.
 - `Sync.wake()`: asks the background thread to sync now instead of at its next poll.
 - `Sync.stored()`: the number and size of the objects a database holds in the bucket, which is what AWS charges
   storage for.

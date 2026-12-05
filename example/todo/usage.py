@@ -9,6 +9,8 @@ the notifications (SNS, SQS and DynamoDB) are not counted, so the result is an e
 
 from dataclasses import dataclass
 
+import humanize
+
 from dsqlite import Stored, Usage
 
 TIER1_REQUEST_PRICE = 0.005 / 1000  # dollars per PUT or LIST request
@@ -37,21 +39,9 @@ class UsageRow:
         return (
             self.name,
             "" if self.number is None else f"{self.number:,}",
-            "" if self.size is None else format_size(self.size),
+            "" if self.size is None else humanize.naturalsize(self.size),  # e.g. "550 Bytes", "1.5 kB"
             "" if self.cost is None else format_cost(self.cost),
         )
-
-
-def format_size(size: int) -> str:
-    """A number of bytes for display, e.g. "1.5 kB"."""
-    if size < 1000:
-        return f"{size} B"
-    value, unit = size / 1000, "kB"
-    for larger_unit in ("MB", "GB"):
-        if value < 1000:
-            break
-        value, unit = value / 1000, larger_unit
-    return f"{value:.1f} {unit}"
 
 
 def format_cost(dollars: float) -> str:

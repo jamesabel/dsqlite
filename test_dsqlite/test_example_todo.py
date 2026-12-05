@@ -12,8 +12,10 @@ import logging
 import os
 import subprocess
 import sys
+import time
 import uuid
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -21,19 +23,21 @@ import pytest
 from awsimple import BucketNotFound, S3Access, S3BucketAlreadyExistsNotOwnedByYou
 from botocore.exceptions import ClientError
 
-from dsqlite import Stored, Sync, Usage
+from dsqlite import Stored, Sync, SyncStatus, Trigger, Usage
 
 from .helpers import client_error, make_database, offline_error, wait_for
 
 platformdirs = pytest.importorskip("platformdirs")
 pytest.importorskip("balsa")
+humanize = pytest.importorskip("humanize")
 pytest.importorskip("pref")
 pytest.importorskip("PySide6")
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # no display is needed, and no window appears
 
-from PySide6.QtCore import Qt  # noqa: E402
-from PySide6.QtGui import QIcon  # noqa: E402
+from PySide6.QtCore import QPoint, Qt  # noqa: E402
+from PySide6.QtGui import QColor, QIcon, QPalette  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QCheckBox, QDialogButtonBox, QMessageBox, QPushButton  # noqa: E402
 
 _REPOSITORY = Path(__file__).parent.parent
@@ -46,9 +50,10 @@ from example.todo.dialogs import HistoryDialog, ItemDialog, PreferencesDialog  #
 from example.todo.instance import INSTANCE_NAME, SingleInstance  # noqa: E402
 from example.todo.logs import log_uncaught_exception  # noqa: E402
 from example.todo.preferences import TodoPreferences, default_database_file, load_preferences  # noqa: E402
+from example.todo.status import status_text  # noqa: E402
 from example.todo.store import TodoStore  # noqa: E402
-from example.todo.times import local_time, now  # noqa: E402
-from example.todo.usage import STORAGE_PRICE, TIER1_REQUEST_PRICE, TIER2_REQUEST_PRICE, TRANSFER_OUT_PRICE, format_cost, format_size, usage_rows  # noqa: E402
+from example.todo.times import ago, day_and_time, exact, now  # noqa: E402
+from example.todo.usage import STORAGE_PRICE, TIER1_REQUEST_PRICE, TIER2_REQUEST_PRICE, TRANSFER_OUT_PRICE, UsageRow, format_cost, usage_rows  # noqa: E402
 from example.todo.window import TodoWindow  # noqa: E402
 
 # What a process running this does must reach neither its stdout nor its stderr. Arguments: the repository, the log directory.
@@ -106,6 +111,10 @@ def window(application: QApplication, preferences: TodoPreferences, monkeypatch:
     todo_window._timer.stop()  # the tests call refresh() themselves
     try:
         wait_for(lambda: todo_window._sync.failure is not None)
+        # The syncing may have stopped before or after the window first refreshed itself, so the window may or may
+        # not have asked about the bucket already (and been declined, above). Either way the test starts with a
+        # failure that has not been shown, and its first refresh() asks.
+        todo_window._failure_shown = False
         yield todo_window
     finally:
         todo_window.close_session()
@@ -141,10 +150,26 @@ def test_store_adds_edits_finishes_and_deletes_items(tmp_path: Path) -> None:
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
-def test_times_are_stored_as_utc_and_shown_as_local_time() -> None:
+def test_times_are_stored_as_utc_and_shown_in_words() -> None:
     assert now().endswith("+00:00")
-    assert local_time(None) == ""
-    assert len(local_time(now())) == len("2026-12-05 12:00")
+    assert ago(None) == day_and_time(None) == exact(None) == ""  # a time that is not there
+    current = time.time()
+
+    def stored(seconds_ago: float) -> str:
+        return datetime.fromtimestamp(current - seconds_ago, UTC).isoformat(timespec="seconds")
+
+    # as stored (text) and as seconds since the epoch alike
+    assert ago(now()) == ago(current) == "just now"
+    assert ago(current - 1) == ago(current - 59) == "just now"  # no count of seconds, which would change every second
+    assert ago(current - 61) == "a minute ago"
+    assert ago(stored(300)) == ago(current - 300) == "5 minutes ago"
+    assert ago(stored(2 * 86400)) == "2 days ago"
+    assert ago(current + 3600) == "just now"  # written by a computer whose clock is ahead: not "an hour from now"
+    midday = datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()  # local time
+    assert day_and_time(midday) == "today 12:00:00"
+    assert day_and_time(midday - 86400) == "yesterday 12:00:00"
+    assert day_and_time(datetime.fromtimestamp(midday, UTC).isoformat()) == "today 12:00:00"  # stored as UTC, shown as local
+    assert exact(midday) == f"{datetime.now():%Y-%m-%d} 12:00:00"
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
@@ -322,7 +347,8 @@ def test_preferences_give_the_database_path_and_the_profile_name(preferences: To
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
 def test_sizes_and_costs_are_formatted_for_display() -> None:
-    assert [format_size(size) for size in (0, 999, 1500, 2_500_000, 3_000_000_000)] == ["0 B", "999 B", "1.5 kB", "2.5 MB", "3.0 GB"]
+    sizes = [UsageRow("", 0, size, 0.0).cells()[2] for size in (0, 999, 1500, 2_500_000, 3_000_000_000)]
+    assert sizes == ["0 Bytes", "999 Bytes", "1.5 kB", "2.5 MB", "3.0 GB"]
     assert format_cost(0.0000054) == "$0.000005"
 
 
@@ -349,7 +375,7 @@ def test_usage_rows_give_the_monthly_cost_of_what_the_bucket_holds_apart_from_th
     assert (storage.number, storage.size, storage.cost) == (3, 2**30, pytest.approx(2**30 * STORAGE_PRICE))
     assert storage.cells() == ("Storage, per month", "3", "1.1 GB", "$0.023000")
     assert [*rows, total] == without[:-1]  # a monthly rate is not added to what the syncing has cost
-    assert usage_rows(usage, Stored())[-1].cells()[1:] == ("0", "0 B", "$0.000000")  # measured, and empty
+    assert usage_rows(usage, Stored())[-1].cells()[1:] == ("0", "0 Bytes", "$0.000000")  # measured, and empty
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
@@ -367,12 +393,12 @@ def test_window_shows_the_usage_of_every_session(window: TodoWindow, preferences
     window.refresh()
     cells = window._usage_tab.cells()
     assert [row[0] for row in cells] == ["Uploads", "Downloads", "Bucket listings", "Upload checks", "Total", "Storage, per month"]
-    assert cells[0][1:3] == ["2", format_size(usage.uploaded_bytes)]
+    assert cells[0][1:3] == ["2", humanize.naturalsize(usage.uploaded_bytes)]
     assert cells[4][3].startswith("$")
     # The bucket holds what was uploaded: the storage is measured in the background after the uploads.
     wait_for(lambda: window._session.storage.stored == Stored(objects=2, size=usage.uploaded_bytes))
     window.refresh()
-    assert window._usage_tab.cells()[5][1:3] == ["2", format_size(usage.uploaded_bytes)]
+    assert window._usage_tab.cells()[5][1:3] == ["2", humanize.naturalsize(usage.uploaded_bytes)]
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
@@ -441,7 +467,7 @@ def test_window_lists_the_items_and_the_buttons_act_on_the_selected_one(window: 
     window.refresh()
     assert [window._table.item(0, column).text() for column in (1, 2, 3)] == ["milk", "two litres", "ann"]
     assert window.selected() is None
-    window._table.selectRow(0)
+    window._table.cellClicked.emit(0, 1)  # as a click in the row, which selects it
     window.toggle_finished()
     assert window._items[0].finished is not None
     assert window._table.item(0, 1).font().strikeOut()
@@ -474,6 +500,15 @@ def test_notifications_are_always_on_and_not_a_preference(window: TodoWindow, pr
     assert PreferencesDialog(None, preferences).findChildren(QCheckBox) == []
 
 
+def _highlighted(window: TodoWindow) -> list[bool]:
+    """Whether each row of the items table is drawn as the selected one: every cell in the highlight colour, the empty last column included."""
+    table = window._table
+    highlight = table.palette().brush(QPalette.ColorRole.Highlight)
+    rows = [[table.item(row, column).background() == highlight for column in range(table.columnCount())] for row in range(table.rowCount())]
+    assert all(len(set(row)) == 1 for row in rows)  # a row is highlighted whole or not at all
+    return [row[0] for row in rows]
+
+
 def _checked(window: TodoWindow) -> list[bool]:
     """Whether the box of each row of the items table is checked."""
     return [window._table.item(row, 0).checkState() == Qt.CheckState.Checked for row in range(window._table.rowCount())]
@@ -490,7 +525,7 @@ def test_the_selected_item_is_the_one_whose_box_is_checked(window: TodoWindow) -
     window._table.item(1, 0).setCheckState(Qt.CheckState.Checked)  # as the user checking the box
     assert window.selected() == eggs
     assert _checked(window) == [False, True]
-    assert [index.row() for index in window._table.selectionModel().selectedRows()] == [1]  # the row is highlighted too
+    assert _highlighted(window) == [False, True]  # the row is highlighted too
     window._table.item(0, 0).setCheckState(Qt.CheckState.Checked)  # checking another box moves the selection
     assert window.selected() == milk
     assert _checked(window) == [True, False]
@@ -502,7 +537,7 @@ def test_the_selected_item_is_the_one_whose_box_is_checked(window: TodoWindow) -
     window._table.item(0, 0).setCheckState(Qt.CheckState.Unchecked)  # unchecking selects nothing
     assert window.selected() is None
     assert _checked(window) == [False, False]
-    assert window._table.selectionModel().selectedRows() == []
+    assert _highlighted(window) == [False, False]
     window.delete()  # nothing is selected, so nothing is deleted
     assert len(window._items) == 2
     window._table.item(1, 0).setCheckState(Qt.CheckState.Checked)
@@ -522,7 +557,7 @@ def test_an_empty_last_column_takes_the_width_that_is_left(window: TodoWindow) -
     assert table.horizontalHeader().stretchLastSection()
     window._store.add("milk", "", "")
     window.refresh()
-    assert table.item(0, table.columnCount() - 1) is None  # nothing is ever in it
+    assert table.item(0, table.columnCount() - 1).text() == ""  # an empty cell, which a highlight of the row covers
     assert table.columnWidth(0) < table.columnWidth(6)  # the box column is only as wide as the box
     usage_table = window._usage_tab._table
     usage_headers = [usage_table.horizontalHeaderItem(column).text() for column in range(usage_table.columnCount())]
@@ -700,3 +735,176 @@ def test_show_in_front_shows_a_hidden_or_minimized_window(window: TodoWindow) ->
     assert not window.isVisible()
     window.show_in_front()  # as when the application is started again while its window is hidden in the system tray
     assert window.isVisible()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_status_text_says_how_the_syncing_is_doing() -> None:
+
+    at = time.time() - 120
+    assert status_text(SyncStatus()) == "Syncing has stopped"
+    assert status_text(SyncStatus(problem=ZeroDivisionError("a fault"))) == "Syncing has stopped: ZeroDivisionError('a fault')"
+    assert status_text(SyncStatus(running=True)) == "Starting to sync…"
+    assert status_text(SyncStatus(running=True, syncing=True, last_synced=at)) == "Syncing…"
+    assert status_text(SyncStatus(running=True, last_synced=at)) == "Synced 2 minutes ago"
+    assert status_text(SyncStatus(running=True, last_synced=at, unpushed=True)) == "Synced 2 minutes ago, changes waiting to be sent"
+    assert status_text(SyncStatus(running=True, problem=offline_error())) == "Offline, will retry (AWS could not be reached), not synced yet"
+    assert status_text(SyncStatus(running=True, last_synced=at, problem=offline_error())) == "Offline, will retry (AWS could not be reached), last synced 2 minutes ago"
+    assert status_text(SyncStatus(running=True, last_synced=at, problem=client_error("SlowDown", 503))) == "Will retry (AWS refused the request for now), last synced 2 minutes ago"
+    assert status_text(SyncStatus(unpushed=True)) == "Syncing has stopped, changes waiting to be sent"
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_window_has_a_sync_status_line(window: TodoWindow, preferences: TodoPreferences, monkeypatch: pytest.MonkeyPatch) -> None:
+    window.refresh()
+    assert window._sync_status.text().startswith("Syncing has stopped: ")  # the bucket of the window fixture does not exist
+    assert "BucketNotFound" in window._sync_status.text()
+    assert window._location.text() == f"s3://{preferences.bucket}/{preferences.list_name}, this computer is replica {window._sync.replica[:8]}"
+    window._store.add("milk", "", "")
+    window.refresh()
+    assert window._sync_status.text().endswith(", changes waiting to be sent")
+    monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text: QMessageBox.StandardButton.Yes)
+    window._failure_shown = False
+    window.refresh()  # creates the bucket and starts a new session
+
+    def synced() -> bool:
+        window.refresh()
+        return window._sync_status.text().startswith("Synced ") and "waiting" not in window._sync_status.text()
+
+    wait_for(synced)
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_usage_table_shows_the_names_of_its_rows_in_full_unless_the_user_set_the_widths(window: TodoWindow, preferences: TodoPreferences, application: QApplication) -> None:
+    table = window._usage_tab._table
+    window._tabs.setCurrentIndex(1)
+    window.show()
+    application.processEvents()
+    assert table.columnWidth(0) >= table.fontMetrics().horizontalAdvance("Storage, per month")
+    table.setColumnWidth(0, 31)
+    window._tabs.setCurrentIndex(0)
+    window._tabs.setCurrentIndex(1)  # shown again: fitted only the first time
+    application.processEvents()
+    assert table.columnWidth(0) == 31
+    window.close()  # keeps the widths
+
+    again = TodoWindow(load_preferences(Path(preferences.config_dir)), QIcon())
+    again._timer.stop()
+    try:
+        wait_for(lambda: again._sync.failure is not None)
+        again.show()
+        application.processEvents()
+        assert again._usage_tab._table.columnWidth(0) == 31  # the user's width, not fitted again
+    finally:
+        again.close_session()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_list_shows_how_long_ago_and_keeps_up_with_the_time(window: TodoWindow, monkeypatch: pytest.MonkeyPatch) -> None:
+    window._store.add("milk", "", "")
+    window.refresh()
+    (item,) = window._items
+    created, modified, finished = (window._table.item(0, column) for column in (4, 5, 6))
+    assert (created.text(), modified.text(), finished.text()) == ("just now", "just now", "")
+    assert created.toolTip() == exact(item.created) and len(created.toolTip()) == len("2026-12-05 12:00:00")  # the date and time themselves
+    assert finished.toolTip() == ""
+    window._table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+    # Ten minutes later nothing has been written, and the list says so.
+    real_now = datetime.now
+    later = type("Later", (datetime,), {"now": classmethod(lambda cls, tz=None: real_now(tz) + timedelta(minutes=10))})
+    monkeypatch.setattr("example.todo.times.datetime", later)
+
+    window.refresh()
+    assert [window._table.item(0, column).text() for column in (4, 5, 6)] == ["10 minutes ago", "10 minutes ago", ""]
+    assert window.selected() == item  # the selection is kept when the texts change
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_history_shows_the_day_and_time_of_each_write(window: TodoWindow, preferences: TodoPreferences) -> None:
+    window._store.add("milk", "", "ann")
+    (item,) = window._store.items()
+    window._store.set_finished(item.id, True)
+    dialog = HistoryDialog(window, window._sync, item.id, preferences)
+    whens = [dialog._table.item(row, 0).text() for row in range(2)]
+    assert all(when.startswith("today ") and len(when) == len("today 12:00:00") for when in whens)
+    assert dialog._table.item(0, 5).text().startswith("today ")  # when it was finished
+    assert dialog._table.item(1, 5).text() == ""
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_status_line_does_not_change_every_second_after_a_sync() -> None:
+    synced = time.time()
+    texts = {status_text(SyncStatus(running=True, last_synced=synced - seconds)) for seconds in range(0, 60, 7)}
+    assert texts == {"Synced just now"}  # one text for the whole first minute
+    assert status_text(SyncStatus(running=True, last_synced=synced - 3600)) == "Synced an hour ago"
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+@pytest.mark.parametrize(
+    ("trigger", "what_for"),
+    [("start", "at startup"), ("poll", "scheduled check"), ("notification", "a change on another computer"), ("local", "a change on this computer"), ("manual", "manual sync")],
+)
+def test_the_status_line_says_how_long_ago_the_last_sync_was_and_what_it_was_for(trigger: Trigger, what_for: str) -> None:
+    synced = time.time() - 300
+    assert status_text(SyncStatus(running=True, last_synced=synced, last_trigger=trigger)) == f"Synced 5 minutes ago ({what_for})"
+    assert status_text(SyncStatus(running=True, last_synced=time.time(), last_trigger=trigger)) == f"Synced just now ({what_for})"
+    offline = status_text(SyncStatus(running=True, last_synced=synced, last_trigger=trigger, problem=offline_error()))
+    assert offline == f"Offline, will retry (AWS could not be reached), last synced 5 minutes ago ({what_for})"
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_manual_sync_shows_in_the_status_line(window: TodoWindow, preferences: TodoPreferences, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text: QMessageBox.StandardButton.Yes)
+    preferences.poll_s = MAX_POLL_S  # so that only the button makes a sync happen
+    window.refresh()  # creates the bucket and starts a new session
+
+    def line() -> str:
+        window.refresh()
+        return str(window._sync_status.text())
+
+    wait_for(lambda: line() == "Synced just now (at startup)")
+    window._sync_button.click()
+    wait_for(lambda: line() == "Synced just now (manual sync)")
+
+
+def _click(window: TodoWindow, application: QApplication, row: int, column: int) -> None:
+    """A real mouse click in a cell of the items table: on its box in the first column, in its middle otherwise."""
+    table = window._table
+    rect = table.visualItemRect(table.item(row, column))
+    point = QPoint(rect.left() + 12, rect.center().y()) if column == 0 else rect.center()
+    QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, point)
+    application.processEvents()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_clicking_the_boxes_and_rows_with_the_mouse_selects_and_clears_and_only_the_selected_row_is_highlighted(window: TodoWindow, application: QApplication) -> None:
+    window._store.add("milk", "", "")
+    window._store.add("eggs", "", "")
+    window.refresh()
+    window.show()
+    application.processEvents()
+    milk, eggs = window._items
+    steps = [
+        ((0, 0), milk, [True, False]),  # check the box of milk
+        ((0, 0), None, [False, False]),  # uncheck it: nothing is selected, and no row is highlighted
+        ((1, 0), eggs, [False, True]),
+        ((0, 0), milk, [True, False]),  # the box of the other row
+        ((0, 0), None, [False, False]),
+        ((1, 1), eggs, [False, True]),  # a click in a row, not on its box
+        ((1, 0), None, [False, False]),  # and its box unchecks it
+        ((1, 2), eggs, [False, True]),  # the same row again, after it was cleared
+    ]
+    for (row, column), selected, marks in steps:
+        _click(window, application, row, column)
+        assert window.selected() == selected
+        assert _checked(window) == _highlighted(window) == marks
+        assert window._table.selectedIndexes() == []  # the table's own selection is never used
+    window._table.item(1, 0).setCheckState(Qt.CheckState.Unchecked)
+    window._store.set_finished(milk.id, True)
+    window.refresh()
+    assert [item.title for item in window._items] == ["eggs", "milk"]  # a finished item is listed last
+    assert window._table.item(1, 1).foreground().color() == QColor("gray")  # finished and not selected: gray
+    _click(window, application, 1, 0)
+    assert _highlighted(window) == [False, True]
+    assert window._table.item(1, 1).foreground() == window._table.palette().brush(QPalette.ColorRole.HighlightedText)
+    _click(window, application, 1, 0)
+    assert window._table.item(1, 1).foreground().color() == QColor("gray")  # gray again once cleared

@@ -38,6 +38,15 @@ The default database file is in the per-user data directory that
 `%LOCALAPPDATA%\<user name>\dsqlite_todo`, on macOS `~/Library/Application Support/dsqlite_todo`, and on Linux
 `~/.local/share/dsqlite_todo` (or under `$XDG_DATA_HOME`).
 
+The status line at the bottom of the window says how the syncing is doing: syncing now, how long ago it last synced
+and what for ("Synced 5 minutes ago (manual sync)": at startup, a scheduled check, a change on this or another
+computer, or the **Sync** button), offline and retrying, or stopped and why, and whether this computer has changes
+that have not been sent yet. To its right is
+the bucket and list that are synced with, and this computer's replica id.
+
+Times are shown in words: "just now" or "5 minutes ago" in the list (the date and time are in the tool tip) and the status line,
+and "today 14:02:07" in the history. Sizes are shown the same way ("1.5 kB").
+
 Only one instance runs at a time for each user of a computer. Starting the application again shows the window of the
 one that is running, and the new one ends.
 
@@ -82,7 +91,7 @@ The application is the package `example/todo`:
 | Module | What is in it |
 |---|---|
 | `constants.py` | The application's name and the synced table |
-| `times.py` | Timestamps as stored (UTC) and as shown (local time) |
+| `times.py` | Times as stored (UTC), and as shown in words with [humanize](https://pypi.org/project/humanize/) |
 | `store.py` | `TodoStore`, the todo table: plain msqlite |
 | `preferences.py` | `TodoPreferences` and the default database file |
 | `session.py` | `Session`: the local database and its `dsqlite.Sync` |
@@ -90,6 +99,7 @@ The application is the package `example/todo`:
 | `logs.py` | Logging with Balsa |
 | `instance.py` | `SingleInstance`: one running instance per user of a computer |
 | `storage.py` | `StorageMeter`: what the list holds in the bucket, measured in the background |
+| `status.py` | The sync status line: how the syncing is doing, in words |
 | `usage.py` | The AWS usage and storage as rows of numbers, sizes and estimated costs |
 | `widgets.py` | What the user interface shares: a read-only table, a form dialog, and saving and restoring positions and column widths |
 | `dialogs.py`, `usage_tab.py`, `window.py` | The user interface |

@@ -1,7 +1,5 @@
 """The dialogs: preferences, one item, and the history of an item."""
 
-from datetime import datetime
-
 from PySide6.QtWidgets import QComboBox, QDialog, QFileDialog, QHBoxLayout, QLineEdit, QPlainTextEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget
 
 from dsqlite import Change, Sync
@@ -9,7 +7,7 @@ from dsqlite import Change, Sync
 from .constants import APPLICATION_TITLE, MAX_POLL_S, MIN_POLL_S, POLL_UNITS, TABLE
 from .preferences import TodoPreferences, default_database_file
 from .store import Item
-from .times import local_time
+from .times import day_and_time
 from .widgets import FormDialog, read_only_table, restore_columns, restore_geometry, saved_columns, saved_geometry, set_row
 
 
@@ -150,10 +148,10 @@ class HistoryDialog(QDialog):
 
     def _cells(self, change: Change) -> tuple[str, ...]:
         """One write as a row of the table."""
-        when = datetime.fromtimestamp(change.stamp.wall_ms / 1000).strftime("%Y-%m-%d %H:%M:%S")
+        when = day_and_time(change.stamp.wall_ms / 1000)
         writer = "this computer" if change.stamp.replica == self._sync.replica else change.stamp.replica[:8]
         state = change.row or {}
-        return when, writer, "deleted" if change.row is None else "written", state.get("title", ""), state.get("assignee", ""), local_time(state.get("finished"))
+        return when, writer, "deleted" if change.row is None else "written", state.get("title", ""), state.get("assignee", ""), day_and_time(state.get("finished"))
 
     def _restore(self) -> None:
         """Bring the selected state back, and close."""

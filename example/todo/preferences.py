@@ -6,7 +6,7 @@ from attr import attrib, attrs
 from platformdirs import user_data_path
 from pref import Pref
 
-from .constants import APPLICATION_AUTHOR, APPLICATION_NAME
+from .constants import APPLICATION_AUTHOR, APPLICATION_NAME, DEFAULT_POLL_S
 
 
 def default_database_file(list_name: str) -> Path:
@@ -25,6 +25,18 @@ class TodoPreferences(Pref):
     list_name = attrib(default="todo", type=str)  # the name of the list in the bucket, so one bucket can hold several lists
     database_file = attrib(default="", type=str)  # the local database; empty for default_database_file()
     aws_profile = attrib(default="", type=str)  # empty for the default credentials
+    # Seconds between looking for other computers' changes when no notification arrives. Each look costs S3 requests.
+    poll_s = attrib(default=DEFAULT_POLL_S, type=int)
+    poll_unit = attrib(default="seconds", type=str)  # the unit the user entered it in (a key of POLL_UNITS), to show it in again
+
+    # Where the user has put the windows and how wide the columns are, as the widgets module saves them. They are
+    # restored when the application starts, so it looks as it did when it was last used.
+    window_geometry = attrib(default="", type=str)
+    window_tab = attrib(default=0, type=int)  # the tab that is shown
+    items_columns = attrib(default="", type=str)
+    usage_columns = attrib(default="", type=str)
+    history_geometry = attrib(default="", type=str)
+    history_columns = attrib(default="", type=str)
 
     def database_path(self) -> Path:
         """The local database file: the one named, or the default for the list."""

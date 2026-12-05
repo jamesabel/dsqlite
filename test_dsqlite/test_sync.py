@@ -11,7 +11,7 @@ import pytest
 from awsimple import Pub, S3Access
 from botocore.exceptions import ClientError, EndpointConnectionError
 
-from dsqlite import ReplicaIdConflictError, Sync, Usage
+from dsqlite import ReplicaIdConflictError, Stored, Sync, Usage
 from dsqlite._bucket import Bucket, load
 
 from .helpers import FAST, client_error, execute, make_database, offline_error, rows, wait_for
@@ -271,6 +271,23 @@ def test_background_sync_without_notifications(tmp_path: Path, bucket: str) -> N
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_wake_makes_the_background_thread_sync_before_its_next_poll(tmp_path: Path, bucket: str) -> None:
+    # No notifications and a poll interval far longer than the test, so only wake() can deliver the change in time.
+    a = Replica(tmp_path, bucket, "a", notifications=False, poll_s=3600.0, local_poll_s=0.05)
+    b = Replica(tmp_path, bucket, "b")
+    a.sync.wake()  # not started: nothing happens
+    with a.sync:
+        wait_for(lambda: a.sync.usage.tier1_requests > 0)  # the first cycle has listed the bucket
+        time.sleep(0.5)  # and has ended
+        b.execute("INSERT INTO files VALUES ('x', 1, NULL)")
+        b.sync.sync()
+        time.sleep(0.5)
+        assert a.rows() == []  # not pulled: a is waiting for its poll interval to pass
+        a.sync.wake()
+        wait_for(lambda: a.rows() == [("x", 1, None)])
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
 def test_background_sync_is_woken_by_a_notification(tmp_path: Path, bucket: str) -> None:
     # The poll interval is far longer than the test, so only a notification can deliver the change in time.
     a = Replica(tmp_path, bucket, "a", poll_s=3600.0, local_poll_s=0.05)
@@ -327,6 +344,24 @@ def test_usage_counts_the_requests_and_bytes_of_a_sync(tmp_path: Path, bucket: s
     assert a.sync.usage == pushed  # each Sync counts its own
     both = pushed + pulled
     assert (both.uploads, both.downloads, both.tier1_requests) == (2, 1, pushed.tier1_requests + pulled.tier1_requests)
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_stored_is_the_number_and_size_of_the_objects_of_the_database_from_every_replica(tmp_path: Path, bucket: str) -> None:
+    a, b = Replica(tmp_path, bucket, "a"), Replica(tmp_path, bucket, "b")
+    assert a.sync.stored() == Stored()
+    a.execute("INSERT INTO files VALUES ('x', 1, 'from a')")
+    a.sync.sync()
+    b.execute("INSERT INTO files VALUES ('y', 2, 'from b')")
+    b.sync.sync()
+    a.sync.snapshot()
+    S3Access(bucket).write_bytes(b"not of this database", "another/changes/x")
+    names = [key for kind in ("replicas", "changes", "snapshots") for key in keys(bucket, kind)]
+    assert len(names) == 5  # two registrations, two change objects and a snapshot
+    listings = a.sync.usage.tier1_requests
+    stored = a.sync.stored()
+    assert stored == b.sync.stored() == Stored(objects=5, size=sum(len(S3Access(bucket).read_bytes(key)) for key in names))
+    assert a.sync.usage.tier1_requests == listings + 1  # asking is a request, and is counted
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.

@@ -1,17 +1,32 @@
-"""What the window and the dialogs have in common: a read-only table and a form dialog."""
+"""What the window and the dialogs have in common: a read-only table, a form dialog, and saving and restoring where things are."""
 
 from collections.abc import Sequence
 
+from PySide6.QtCore import QByteArray
 from PySide6.QtWidgets import QAbstractItemView, QDialog, QDialogButtonBox, QFormLayout, QTableWidget, QTableWidgetItem, QWidget
 
+# How a selected row is drawn: one band in the highlight colour. Without it the Windows 11 style draws a short
+# vertical bar at the left of every cell of the row, which reads as a mark on each cell and not as one selected row.
+SELECTED_ROW_STYLE = "QTableView::item:selected { background-color: palette(highlight); color: palette(highlighted-text); }"
 
-def read_only_table(headers: Sequence[str], rows: int = 0) -> QTableWidget:
-    """A table with these column headers, whose rows are selected whole and one at a time, and can not be edited."""
+
+def read_only_table(headers: Sequence[str], rows: int = 0, spacer: bool = False) -> QTableWidget:
+    """
+    A table with these column headers, whose rows are selected whole and one at a time, and can not be edited.
+
+    :param headers: the header of each column
+    :param rows: the number of rows to start with
+    :param spacer: add an empty last column that takes the width that is left, so that the last of the columns given is no wider than it needs to be
+    """
+    if spacer:
+        headers = [*headers, ""]
     table = QTableWidget(rows, len(headers))
     table.setHorizontalHeaderLabels(headers)
+    table.horizontalHeader().setStretchLastSection(spacer)
     table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
     table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
     table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    table.setStyleSheet(SELECTED_ROW_STYLE)
     return table
 
 
@@ -44,3 +59,42 @@ class FormDialog(QDialog):
     def set_acceptable(self, acceptable: bool) -> None:
         """Enable OK only if what the form holds can be accepted."""
         self._buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(acceptable)
+
+
+# Where the user has put things, as text that can be kept in the preferences: Qt's own saved state, in hex.
+
+
+def _to_text(state: QByteArray) -> str:
+    """A saved state as text."""
+    return bytes(state.toHex().data()).decode()
+
+
+def _from_text(text: str) -> QByteArray:
+    """The saved state of a text (the reverse of _to_text())."""
+    return QByteArray.fromHex(text.encode())
+
+
+def saved_geometry(widget: QWidget) -> str:
+    """The position and size of a window or dialog, maximized or not, to restore with restore_geometry()."""
+    return _to_text(widget.saveGeometry())
+
+
+def restore_geometry(widget: QWidget, saved: str) -> None:
+    """Put a window or dialog where it was when saved_geometry() gave this. An empty text (nothing saved yet) leaves it as it is."""
+    if saved:
+        widget.restoreGeometry(_from_text(saved))
+
+
+def saved_columns(table: QTableWidget) -> str:
+    """The widths and order of a table's columns, to restore with restore_columns(). It starts with the number of columns."""
+    return f"{table.columnCount()}:{_to_text(table.horizontalHeader().saveState())}"
+
+
+def restore_columns(table: QTableWidget, saved: str) -> None:
+    """
+    Give a table's columns the widths and order they had when saved_columns() gave this. Nothing saved yet, or saved
+    of a table with another number of columns (an earlier version of the application), leaves them as they are.
+    """
+    count, _separator, state = saved.partition(":")
+    if state and count == str(table.columnCount()):
+        table.horizontalHeader().restoreState(_from_text(state))

@@ -20,8 +20,10 @@ The modules, from the data outwards:
 - ``session``: the local database and its ``dsqlite.Sync``, which is all the syncing there is
 - ``bucket``: recognizing a missing S3 bucket and creating it
 - ``logs``: logging with Balsa
-- ``usage``: what the syncing has used of AWS, and an estimate of its cost
-- ``widgets``: what the user interface shares (a read-only table, a form dialog)
+- ``instance``: one running instance per user, which a second start shows
+- ``storage``: what the list holds in the bucket, measured in the background
+- ``usage``: what the syncing has used of AWS and what the bucket holds, and an estimate of their cost
+- ``widgets``: what the user interface shares (a read-only table, a form dialog, saving and restoring where things are)
 - ``dialogs``, ``usage_tab`` and ``window``: the user interface
 - ``app``: the application and its system tray icon
 """

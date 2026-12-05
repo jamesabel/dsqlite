@@ -21,7 +21,7 @@ import pytest
 from awsimple import BucketNotFound, S3Access, S3BucketAlreadyExistsNotOwnedByYou
 from botocore.exceptions import ClientError
 
-from dsqlite import Sync, Usage
+from dsqlite import Stored, Sync, Usage
 
 from .helpers import client_error, make_database, offline_error, wait_for
 
@@ -32,21 +32,23 @@ pytest.importorskip("PySide6")
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # no display is needed, and no window appears
 
+from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtGui import QIcon  # noqa: E402
-from PySide6.QtWidgets import QApplication, QCheckBox, QDialogButtonBox, QMessageBox  # noqa: E402
+from PySide6.QtWidgets import QApplication, QCheckBox, QDialogButtonBox, QMessageBox, QPushButton  # noqa: E402
 
 _REPOSITORY = Path(__file__).parent.parent
 sys.path.insert(0, str(_REPOSITORY))  # the example is a package in the repository (example.todo), not an installed one
 
 from example.todo.app import make_icon, make_tray  # noqa: E402
 from example.todo.bucket import bucket_is_missing, create_bucket  # noqa: E402
-from example.todo.constants import APPLICATION_AUTHOR, APPLICATION_NAME, POLL_S  # noqa: E402
+from example.todo.constants import APPLICATION_AUTHOR, APPLICATION_NAME, DEFAULT_POLL_S, MAX_POLL_S, MIN_POLL_S  # noqa: E402
 from example.todo.dialogs import HistoryDialog, ItemDialog, PreferencesDialog  # noqa: E402
+from example.todo.instance import INSTANCE_NAME, SingleInstance  # noqa: E402
 from example.todo.logs import log_uncaught_exception  # noqa: E402
 from example.todo.preferences import TodoPreferences, default_database_file, load_preferences  # noqa: E402
 from example.todo.store import TodoStore  # noqa: E402
 from example.todo.times import local_time, now  # noqa: E402
-from example.todo.usage import TIER1_REQUEST_PRICE, TIER2_REQUEST_PRICE, TRANSFER_OUT_PRICE, format_cost, format_size, usage_rows  # noqa: E402
+from example.todo.usage import STORAGE_PRICE, TIER1_REQUEST_PRICE, TIER2_REQUEST_PRICE, TRANSFER_OUT_PRICE, format_cost, format_size, usage_rows  # noqa: E402
 from example.todo.window import TodoWindow  # noqa: E402
 
 # What a process running this does must reach neither its stdout nor its stderr. Arguments: the repository, the log directory.
@@ -291,8 +293,20 @@ def test_the_application_author_is_the_local_user() -> None:
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
-def test_the_poll_interval_is_dsqlites_default() -> None:
-    assert POLL_S == 60.0
+def test_the_poll_interval_is_a_preference_that_defaults_to_dsqlites_default(window: TodoWindow, preferences: TodoPreferences) -> None:
+    assert preferences.poll_s == DEFAULT_POLL_S == 60
+    assert window._sync._poll_s == 60
+    dialog = PreferencesDialog(window, preferences)
+    assert (dialog.poll_interval.value(), dialog.poll_unit.currentText(), dialog.poll_s()) == (60, "seconds", 60)
+    dialog.poll_interval.setValue(1)  # below what can be entered
+    assert dialog.poll_interval.value() == MIN_POLL_S
+    dialog.poll_interval.setValue(300)
+    dialog.accept()
+    assert preferences.poll_s == 300
+    assert load_preferences(Path(preferences.config_dir)).poll_s == 300  # stored
+    window._restart_session()
+    assert window._sync._poll_s == 300
+    wait_for(lambda: window._sync.failure is not None)  # the bucket still does not exist, which ends this session's syncing too
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
@@ -315,14 +329,27 @@ def test_sizes_and_costs_are_formatted_for_display() -> None:
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
 def test_usage_rows_give_the_number_size_and_cost_of_the_transfers() -> None:
     usage = Usage(uploads=2, uploaded_bytes=1500, downloads=1, downloaded_bytes=2**30, tier1_requests=5, tier2_requests=3)
-    uploads, downloads, other, total = usage_rows(usage)
+    uploads, downloads, listings, upload_checks, total, storage = usage_rows(usage)
     assert (uploads.number, uploads.size, uploads.cost) == (2, 1500, pytest.approx(2 * TIER1_REQUEST_PRICE))
     assert (downloads.number, downloads.size, downloads.cost) == (1, 2**30, pytest.approx(TIER2_REQUEST_PRICE + 2**30 * TRANSFER_OUT_PRICE))
-    assert (other.number, other.size, other.cost) == (5, None, pytest.approx(3 * TIER1_REQUEST_PRICE + 2 * TIER2_REQUEST_PRICE))
+    assert (listings.name, listings.number, listings.size, listings.cost) == ("Bucket listings", 3, None, pytest.approx(3 * TIER1_REQUEST_PRICE))
+    assert (upload_checks.name, upload_checks.number, upload_checks.size, upload_checks.cost) == ("Upload checks", 2, None, pytest.approx(2 * TIER2_REQUEST_PRICE))
     assert (total.number, total.size) == (8, 1500 + 2**30)
     assert total.cost == pytest.approx(5 * TIER1_REQUEST_PRICE + 3 * TIER2_REQUEST_PRICE + 2**30 * TRANSFER_OUT_PRICE)
     assert uploads.cells() == ("Uploads", "2", "1.5 kB", "$0.000010")
-    assert other.cells()[2] == ""
+    assert listings.cells()[2] == ""
+    assert storage.cells() == ("Storage, per month", "", "", "")  # not measured yet
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_usage_rows_give_the_monthly_cost_of_what_the_bucket_holds_apart_from_the_total() -> None:
+    usage = Usage(uploads=1, uploaded_bytes=10, tier1_requests=1)
+    without = usage_rows(usage)
+    *rows, total, storage = usage_rows(usage, Stored(objects=3, size=2**30))
+    assert (storage.number, storage.size, storage.cost) == (3, 2**30, pytest.approx(2**30 * STORAGE_PRICE))
+    assert storage.cells() == ("Storage, per month", "3", "1.1 GB", "$0.023000")
+    assert [*rows, total] == without[:-1]  # a monthly rate is not added to what the syncing has cost
+    assert usage_rows(usage, Stored())[-1].cells()[1:] == ("0", "0 B", "$0.000000")  # measured, and empty
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
@@ -339,9 +366,25 @@ def test_window_shows_the_usage_of_every_session(window: TodoWindow, preferences
     assert usage.uploaded_bytes > 0
     window.refresh()
     cells = window._usage_tab.cells()
-    assert [row[0] for row in cells] == ["Uploads", "Downloads", "Other requests", "Total"]
+    assert [row[0] for row in cells] == ["Uploads", "Downloads", "Bucket listings", "Upload checks", "Total", "Storage, per month"]
     assert cells[0][1:3] == ["2", format_size(usage.uploaded_bytes)]
-    assert cells[3][3].startswith("$")
+    assert cells[4][3].startswith("$")
+    # The bucket holds what was uploaded: the storage is measured in the background after the uploads.
+    wait_for(lambda: window._session.storage.stored == Stored(objects=2, size=usage.uploaded_bytes))
+    window.refresh()
+    assert window._usage_tab.cells()[5][1:3] == ["2", format_size(usage.uploaded_bytes)]
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_storage_is_not_known_while_the_bucket_can_not_be_asked(window: TodoWindow) -> None:
+    meter = window._session.storage
+    meter.measure()  # the bucket of the window fixture does not exist
+    assert meter.stored is None
+    window.refresh()
+    assert window._usage_tab.cells()[5] == ["Storage, per month", "", "", ""]
+    meter.stop()
+    assert not meter.is_alive()
+    meter.stop()  # stopping again is harmless
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
@@ -380,7 +423,7 @@ def test_history_dialog_lists_the_writes_of_an_item_and_restores_one(window: Tod
     (item,) = window._store.items()
     window._store.edit(item.id, "oat milk", "", "bob")
     assert ItemDialog(window, item).windowTitle() == "Edit item"
-    dialog = HistoryDialog(window, window._sync, item.id)
+    dialog = HistoryDialog(window, window._sync, item.id, window._preferences)
     table = dialog._table
     assert [table.horizontalHeaderItem(column).text() for column in range(table.columnCount())] == list(HistoryDialog.HEADERS)
     assert [[table.item(row, column).text() for column in (1, 2, 3, 4)] for row in range(table.rowCount())] == [
@@ -396,12 +439,12 @@ def test_history_dialog_lists_the_writes_of_an_item_and_restores_one(window: Tod
 def test_window_lists_the_items_and_the_buttons_act_on_the_selected_one(window: TodoWindow) -> None:
     window._store.add("milk", "two litres", "ann")
     window.refresh()
-    assert [window._table.item(0, column).text() for column in (0, 1, 2)] == ["milk", "two litres", "ann"]
+    assert [window._table.item(0, column).text() for column in (1, 2, 3)] == ["milk", "two litres", "ann"]
     assert window.selected() is None
     window._table.selectRow(0)
     window.toggle_finished()
     assert window._items[0].finished is not None
-    assert window._table.item(0, 0).font().strikeOut()
+    assert window._table.item(0, 1).font().strikeOut()
     assert window.selected() == window._items[0]  # the selection is kept
     window.toggle_finished()
     assert window._items[0].finished is None
@@ -429,3 +472,231 @@ def test_notifications_are_always_on_and_not_a_preference(window: TodoWindow, pr
     assert window._sync._notifications is True
     assert not hasattr(preferences, "notifications")
     assert PreferencesDialog(None, preferences).findChildren(QCheckBox) == []
+
+
+def _checked(window: TodoWindow) -> list[bool]:
+    """Whether the box of each row of the items table is checked."""
+    return [window._table.item(row, 0).checkState() == Qt.CheckState.Checked for row in range(window._table.rowCount())]
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_selected_item_is_the_one_whose_box_is_checked(window: TodoWindow) -> None:
+    window._store.add("milk", "", "")
+    window._store.add("eggs", "", "")
+    window.refresh()
+    milk, eggs = window._items
+    assert window.selected() is None
+    assert _checked(window) == [False, False]
+    window._table.item(1, 0).setCheckState(Qt.CheckState.Checked)  # as the user checking the box
+    assert window.selected() == eggs
+    assert _checked(window) == [False, True]
+    assert [index.row() for index in window._table.selectionModel().selectedRows()] == [1]  # the row is highlighted too
+    window._table.item(0, 0).setCheckState(Qt.CheckState.Checked)  # checking another box moves the selection
+    assert window.selected() == milk
+    assert _checked(window) == [True, False]
+    window._table.cellClicked.emit(1, 2)  # as a click anywhere else in a row
+    assert window.selected() == eggs
+    assert _checked(window) == [False, True]
+    window._table.setCurrentCell(0, 2)  # as moving with the keyboard
+    assert window.selected() == milk
+    window._table.item(0, 0).setCheckState(Qt.CheckState.Unchecked)  # unchecking selects nothing
+    assert window.selected() is None
+    assert _checked(window) == [False, False]
+    assert window._table.selectionModel().selectedRows() == []
+    window.delete()  # nothing is selected, so nothing is deleted
+    assert len(window._items) == 2
+    window._table.item(1, 0).setCheckState(Qt.CheckState.Checked)
+    window._store.add("bread", "", "")
+    window.refresh()
+    assert window.selected() == eggs  # kept when the table is filled again
+    window.delete()
+    assert window.selected() is None
+    assert [item.title for item in window._items] == ["milk", "bread"]
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_an_empty_last_column_takes_the_width_that_is_left(window: TodoWindow) -> None:
+    table = window._table
+    headers = [table.horizontalHeaderItem(column).text() for column in range(table.columnCount())]
+    assert headers == ["", "Title", "Description", "Assignee", "Created", "Modified", "Finished", ""]
+    assert table.horizontalHeader().stretchLastSection()
+    window._store.add("milk", "", "")
+    window.refresh()
+    assert table.item(0, table.columnCount() - 1) is None  # nothing is ever in it
+    assert table.columnWidth(0) < table.columnWidth(6)  # the box column is only as wide as the box
+    usage_table = window._usage_tab._table
+    usage_headers = [usage_table.horizontalHeaderItem(column).text() for column in range(usage_table.columnCount())]
+    assert usage_headers == ["", "Number", "Size", "Estimated cost", ""]  # the usage table has one as well
+    assert usage_table.horizontalHeader().stretchLastSection()
+    assert all(len(row) == 4 for row in window._usage_tab.cells())
+    assert not HistoryDialog(window, window._sync, "no item", window._preferences)._table.horizontalHeader().stretchLastSection()  # a table that asks for none has none
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_buttons_that_act_on_the_selected_item_are_enabled_only_when_one_is_selected(window: TodoWindow) -> None:
+    def enabled() -> dict[str, bool]:
+        return {button.text(): button.isEnabled() for button in window.findChildren(QPushButton)}
+
+    window.refresh()
+    # Sync is disabled as well: the syncing of the window fixture has stopped, so there is nothing to ask of it.
+    nothing_selected = {"Add": True, "Edit": False, "Finish / reopen": False, "Delete": False, "History": False, "Sync": False, "Preferences": True}
+    assert enabled() == nothing_selected  # an empty list
+    window._store.add("milk", "", "")
+    window.refresh()
+    assert enabled() == nothing_selected  # an item, not selected
+    window._table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+    assert enabled() == {**dict.fromkeys(nothing_selected, True), "Sync": False}
+    window._table.item(0, 0).setCheckState(Qt.CheckState.Unchecked)
+    assert enabled() == nothing_selected
+    window._table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+    window.delete()  # the selected item is gone, so nothing is selected
+    assert enabled() == nothing_selected
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_items_table_has_no_lines_between_its_cells(window: TodoWindow) -> None:
+    assert not window._table.showGrid()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_selected_row_is_drawn_as_one_band_in_every_table(window: TodoWindow) -> None:
+    # The Windows 11 style otherwise draws a vertical bar in each cell of a selected row. What is drawn can only be
+    # seen on that platform, so this checks that each table has the style that replaces it.
+    tables = [window._table, window._usage_tab._table, HistoryDialog(window, window._sync, "no item", window._preferences)._table]
+    for table in tables:
+        assert "QTableView::item:selected" in table.styleSheet()
+        assert "palette(highlight)" in table.styleSheet()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_window_is_restored_to_where_it_was(window: TodoWindow, preferences: TodoPreferences) -> None:
+    usage_table = window._usage_tab._table
+    assert (preferences.window_geometry, preferences.items_columns, preferences.usage_columns, preferences.window_tab) == ("", "", "", 0)  # nothing kept yet
+    window.setGeometry(140, 160, 520, 333)  # within the screen, where Qt keeps a restored window
+    window._tabs.setCurrentIndex(1)
+    window._table.setColumnWidth(1, 211)
+    window._table.setColumnWidth(6, 157)
+    usage_table.setColumnWidth(3, 187)
+    window.close()  # hides the window to the system tray, and keeps where it was
+    assert not window.isVisible()
+    stored = load_preferences(Path(preferences.config_dir))
+    assert stored.window_tab == 1
+    assert stored.items_columns.startswith("8:") and stored.usage_columns.startswith("5:")
+    first_columns = stored.items_columns
+
+    again = TodoWindow(stored, QIcon())  # as the next run of the application
+    again._timer.stop()
+    try:
+        wait_for(lambda: again._sync.failure is not None)
+        assert (again.geometry().width(), again.geometry().height()) == (520, 333)
+        assert (again.geometry().x(), again.geometry().y()) == (140, 160)
+        assert again._tabs.currentIndex() == 1
+        assert (again._table.columnWidth(1), again._table.columnWidth(6)) == (211, 157)
+        assert again._usage_tab._table.columnWidth(3) == 187
+        assert again._table.horizontalHeader().stretchLastSection()  # the empty last column still takes what is left
+        again._store.add("milk", "", "")
+        again.refresh()
+        assert again._table.columnWidth(1) == 211  # filling the table keeps the widths
+        again._table.setColumnWidth(1, 99)
+    finally:
+        again.close_session()  # quitting keeps it too
+    assert load_preferences(Path(preferences.config_dir)).items_columns != first_columns
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_history_dialog_is_restored_to_where_it_was(window: TodoWindow, preferences: TodoPreferences) -> None:
+    window._store.add("milk", "", "ann")
+    (item,) = window._store.items()
+    dialog = HistoryDialog(window, window._sync, item.id, preferences)
+    dialog.setGeometry(120, 130, 640, 280)
+    dialog._table.setColumnWidth(3, 173)
+    dialog.reject()  # closed without restoring a state
+    again = HistoryDialog(window, window._sync, item.id, preferences)
+    assert (again.geometry().x(), again.geometry().y(), again.geometry().width(), again.geometry().height()) == (120, 130, 640, 280)
+    assert again._table.columnWidth(3) == 173
+    again._table.selectRow(0)
+    again._restore()  # closed by restoring a state: kept as well
+    assert preferences.history_geometry and preferences.history_columns
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_column_widths_saved_of_another_number_of_columns_are_not_restored(window: TodoWindow, preferences: TodoPreferences) -> None:
+    before = [window._table.columnWidth(column) for column in range(window._table.columnCount())]
+    kept = window._usage_tab.saved_columns()  # of a table with five columns
+    preferences.items_columns = kept
+    window._restore_layout()
+    assert [window._table.columnWidth(column) for column in range(window._table.columnCount())] == before
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_poll_interval_is_entered_in_seconds_minutes_or_hours(application: QApplication, preferences: TodoPreferences) -> None:
+    dialog = PreferencesDialog(None, preferences)
+    assert [dialog.poll_unit.itemText(index) for index in range(dialog.poll_unit.count())] == ["seconds", "minutes", "hours"]
+    dialog.poll_interval.setValue(90)
+    dialog.poll_unit.setCurrentText("minutes")  # the number is kept: 90 minutes
+    assert (dialog.poll_interval.value(), dialog.poll_s()) == (90, 90 * 60)
+    dialog.poll_unit.setCurrentText("hours")  # 90 hours is more than can be entered
+    assert (dialog.poll_interval.value(), dialog.poll_s()) == (24, MAX_POLL_S)
+    dialog.poll_interval.setValue(0)
+    assert dialog.poll_interval.value() == 1  # at least one of a unit longer than the shortest interval
+    dialog.poll_interval.setValue(2)
+    dialog.accept()
+    assert (preferences.poll_s, preferences.poll_unit) == (2 * 60 * 60, "hours")
+    again = PreferencesDialog(None, load_preferences(Path(preferences.config_dir)))
+    assert (again.poll_interval.value(), again.poll_unit.currentText()) == (2, "hours")  # shown in the unit it was entered in
+    preferences.poll_s = 90  # not a whole number of the stored unit, as an older version could have left it
+    in_seconds = PreferencesDialog(None, preferences)
+    assert (in_seconds.poll_interval.value(), in_seconds.poll_unit.currentText()) == (90, "seconds")
+    preferences.poll_unit = "fortnights"  # not a unit
+    unknown_unit = PreferencesDialog(None, preferences)
+    assert (unknown_unit.poll_s(), unknown_unit.poll_unit.currentText()) == (90, "seconds")
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_sync_button_syncs_now_and_is_disabled_while_syncing_has_stopped(window: TodoWindow, preferences: TodoPreferences, monkeypatch: pytest.MonkeyPatch) -> None:
+    window.refresh()
+    assert not window._sync_button.isEnabled()  # the bucket does not exist, so syncing has stopped
+    monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text: QMessageBox.StandardButton.Yes)
+    preferences.poll_s = MAX_POLL_S  # so that only the button can make the next sync happen during the test
+    window._failure_shown = False
+    window.refresh()  # creates the bucket and starts a new session
+    assert window._sync_button.isEnabled()
+    wait_for(lambda: window.usage().tier1_requests > 0)
+    other_db = make_database(Path(preferences.database_file).parent, name="other")
+    TodoStore(other_db).add("from another computer", "", "")
+    Sync(other_db, preferences.bucket, preferences.list_name, ["todo"]).sync()
+    window._sync_button.click()
+    wait_for(lambda: [item.title for item in window._store.items()] == ["from another computer"])
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_second_instance_finds_the_first_which_is_told_of_it(application: QApplication) -> None:
+    name = f"dsqlite-test-{uuid.uuid4().hex}"  # not the application's, which may be running on this computer
+    assert APPLICATION_NAME in INSTANCE_NAME and APPLICATION_AUTHOR in INSTANCE_NAME  # one per application and user
+    first = SingleInstance(name)
+    activations: list[bool] = []
+    first.activated.connect(lambda: activations.append(True))
+    assert first.is_first
+    for expected in (1, 2):
+        second = SingleInstance(name)
+        assert not second.is_first
+        wait_for(lambda: application.processEvents() or len(activations) == expected)  # noqa: B023
+    first.close()
+    again = SingleInstance(name)  # the first has ended, so the next start is the first again
+    assert again.is_first
+    again.close()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_show_in_front_shows_a_hidden_or_minimized_window(window: TodoWindow) -> None:
+    assert not window.isVisible()
+    window.show_in_front()
+    assert window.isVisible()
+    window.showMinimized()
+    assert window.isMinimized()
+    window.show_in_front()
+    assert window.isVisible() and not window.isMinimized()
+    window.close()
+    assert not window.isVisible()
+    window.show_in_front()  # as when the application is started again while its window is hidden in the system tray
+    assert window.isVisible()

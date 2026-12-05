@@ -19,7 +19,7 @@ from typing import Any
 
 from awsimple import S3Access, S3ObjectAlreadyExists, S3RequestTier
 
-from ._types import Change, DSQLiteError, Stamp, Usage
+from ._types import Change, DSQLiteError, Stamp, Stored, Usage
 
 FORMAT = 1
 SUFFIX = ".json.gz"
@@ -202,6 +202,11 @@ class Bucket:
         return _changes(payload), {str(replica): int(seq) for replica, seq in payload["positions"].items()}
 
     # usage
+
+    def stored(self) -> Stored:
+        """What this database holds in the bucket (see Stored). It lists the database's objects: a request per 1000 of them."""
+        objects = self.s3.list_objects(f"{self._name}/")
+        return Stored(objects=len(objects), size=sum(listed.size for listed in objects.values()))
 
     def usage(self) -> Usage:
         """What every thread has used of S3 through this Bucket (see Usage)."""

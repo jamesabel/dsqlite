@@ -3,8 +3,8 @@
 import logging
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QCloseEvent, QColor, QIcon
-from PySide6.QtWidgets import QDialog, QHBoxLayout, QMainWindow, QMessageBox, QPushButton, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget
+from PySide6.QtGui import QBrush, QCloseEvent, QColor, QIcon, QPalette
+from PySide6.QtWidgets import QAbstractItemView, QDialog, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget
 
 from dsqlite import Sync, Usage
 
@@ -13,8 +13,9 @@ from .constants import APPLICATION_NAME, APPLICATION_TITLE, SYNC_STOPPED
 from .dialogs import HistoryDialog, ItemDialog, PreferencesDialog
 from .preferences import TodoPreferences
 from .session import Session
+from .status import status_text
 from .store import Item, TodoStore
-from .times import local_time
+from .times import ago, exact
 from .usage_tab import UsageTab
 from .widgets import read_only_table, restore_columns, restore_geometry, saved_columns, saved_geometry, set_row
 
@@ -22,6 +23,7 @@ from .widgets import read_only_table, restore_columns, restore_geometry, saved_c
 HEADERS = ("", "Title", "Description", "Assignee", "Created", "Modified", "Finished")
 CHECK_COLUMN = 0
 TITLE_COLUMN = 1
+TIME_COLUMNS = (4, 5, 6)  # created, modified and finished
 REFRESH_MS = 1000  # between rereading the local table, which is how other computers' changes get shown
 
 log = logging.getLogger(APPLICATION_NAME)
@@ -41,6 +43,7 @@ class TodoWindow(QMainWindow):
         self._preferences = preferences
         self._session = Session(preferences)
         self._items: list[Item] = []
+        self._shown: list[tuple[str, ...]] = []  # the texts of the table's rows, as last filled
         self._selected_id: str | None = None  # the id of the selected item, whose box is checked
         self._failure_shown = False
         self._usage_of_closed_sessions = Usage()
@@ -49,6 +52,9 @@ class TodoWindow(QMainWindow):
         self.resize(900, 420)
 
         self._table = read_only_table(HEADERS, spacer=True)  # "Finished" is then no wider than the other columns
+        # The window draws the highlight of the selected item's row itself (see _paint_row()). The table's own
+        # selection would highlight whichever row was clicked last, also the row whose box was just unchecked.
+        self._table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self._table.setShowGrid(False)  # no lines between the cells, which stand out as bars across the highlight of the selected row
         self._selection_buttons: list[QPushButton] = []  # the buttons that act on the selected item
         self._table.doubleClicked.connect(self.edit)
@@ -61,6 +67,12 @@ class TodoWindow(QMainWindow):
         self._tabs.addTab(self._usage_tab, "AWS usage")
         self.setCentralWidget(self._tabs)
         self._restore_layout()
+
+        # The status bar: how the syncing is doing on the left, and what is synced with on the right.
+        self._sync_status = QLabel()
+        self._location = QLabel()
+        self.statusBar().addWidget(self._sync_status, 1)
+        self.statusBar().addPermanentWidget(self._location)
         self._select(None)  # nothing is selected at the start, also in an empty list, which refresh() does not fill
 
         # Other computers' changes arrive in the local table by themselves, so showing them is just rereading it.
@@ -164,27 +176,30 @@ class TodoWindow(QMainWindow):
 
     def refresh(self) -> None:
         """Show the local table and the usage as they are now, and a failure of the syncing if there is a new one."""
-        self.statusBar().showMessage(f"s3://{self._preferences.bucket}/{self._preferences.list_name}, this computer is replica {self._sync.replica[:8]}")
         if self._show_failure():
             return
+        self._location.setText(f"s3://{self._preferences.bucket}/{self._preferences.list_name}, this computer is replica {self._sync.replica[:8]}")
+        self._sync_status.setText(status_text(self._sync.status))
         self._sync_button.setEnabled(self._sync.failure is None)  # there is nothing to ask of syncing that has stopped
         self._usage_tab.show_usage(self.usage(), self._session.storage.stored)
         items = self._store.items()
-        if items == self._items:
+        # The times are shown as how long ago they were, so the texts change with time as well as with the items.
+        shown = [("", item.title, item.description, item.assignee, ago(item.created), ago(item.modified), ago(item.finished)) for item in items]
+        if items == self._items and shown == self._shown:
             return
-        self._items = items
+        self._items, self._shown = items, shown
         self._table.blockSignals(True)  # filling the table is not the user selecting
         try:
             self._table.setRowCount(len(items))
-            for row, item in enumerate(items):
-                cells = set_row(self._table, row, ("", item.title, item.description, item.assignee, local_time(item.created), local_time(item.modified), local_time(item.finished)))
+            for row, (item, texts) in enumerate(zip(items, shown, strict=True)):
+                cells = set_row(self._table, row, (*texts, ""))  # the last is the cell of the empty last column, so that a highlight spans the row
+                for column, when in zip(TIME_COLUMNS, (item.created, item.modified, item.finished), strict=True):
+                    cells[column].setToolTip(exact(when))  # the date and time themselves
                 cells[CHECK_COLUMN].setFlags(cells[CHECK_COLUMN].flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                if item.finished is not None:  # gray, with the title struck out
-                    for column, cell in enumerate(cells):
-                        font = cell.font()
-                        font.setStrikeOut(column == TITLE_COLUMN)
-                        cell.setFont(font)
-                        cell.setForeground(QColor("gray"))
+                if item.finished is not None:  # the title is struck out (and the row is gray, see _paint_row())
+                    font = cells[TITLE_COLUMN].font()
+                    font.setStrikeOut(True)
+                    cells[TITLE_COLUMN].setFont(font)
         finally:
             self._table.blockSignals(False)
         self._table.resizeColumnToContents(CHECK_COLUMN)
@@ -206,14 +221,24 @@ class TodoWindow(QMainWindow):
             button.setEnabled(item_id is not None)
         self._table.blockSignals(True)  # the changes made here are not the user's
         try:
-            self._table.clearSelection()
             for row, item in enumerate(self._items):
                 is_selected = item.id == item_id
                 self._table.item(row, CHECK_COLUMN).setCheckState(Qt.CheckState.Checked if is_selected else Qt.CheckState.Unchecked)
-                if is_selected:
-                    self._table.selectRow(row)
+                self._paint_row(row, item, is_selected)
         finally:
             self._table.blockSignals(False)
+
+    def _paint_row(self, row: int, item: Item, is_selected: bool) -> None:
+        """Give a row its colours: highlighted if its item is the selected one, else plain, or gray if the item is finished."""
+        palette = self._table.palette()
+        if is_selected:
+            background, foreground = palette.brush(QPalette.ColorRole.Highlight), palette.brush(QPalette.ColorRole.HighlightedText)
+        else:
+            background, foreground = QBrush(), QBrush(QColor("gray")) if item.finished is not None else QBrush()  # an empty brush is the table's own colour
+        for column in range(self._table.columnCount()):
+            cell = self._table.item(row, column)
+            cell.setBackground(background)
+            cell.setForeground(foreground)
 
     def _box_changed(self, cell: QTableWidgetItem) -> None:
         """The user checked a box, which selects its item, or unchecked the box of the selected item, which selects none."""

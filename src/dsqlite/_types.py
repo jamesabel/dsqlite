@@ -5,6 +5,9 @@ from typing import Any, Literal, Self
 
 type Op = Literal["put", "delete"]
 type Origin = Literal["local", "remote"]
+# What made the background thread sync: its start, the poll interval passing, a peer's notification, a local change to
+# push, or the application asking (Sync.wake()).
+type Trigger = Literal["start", "poll", "notification", "local", "manual"]
 
 
 @dataclass(frozen=True, order=True)
@@ -47,6 +50,20 @@ class SyncResult:
     applied: int = 0  # remote changes that won and were written to the tables
     superseded: int = 0  # remote changes recorded in history only, because the local row was newer
     held: list[str] = field(default_factory=list)  # peer replica ids whose changes wait for a local schema change
+
+
+@dataclass(frozen=True)
+class SyncStatus:
+    """How the background syncing of a Sync is doing (Sync.status), for showing to a user."""
+
+    running: bool = False  # the background thread is running
+    syncing: bool = False  # it is in a sync cycle right now
+    last_synced: float | None = None  # when its last cycle that reached the bucket ended (time.time()); None if none has
+    last_trigger: Trigger | None = None  # what made it run that cycle; None if there has been none
+    unpushed: bool = False  # there are local changes that have not been pushed yet
+    # Why the last cycle was not completed. While running: AWS could not be reached or refused for now, and the next
+    # cycle tries again. Not running: the fault that ended the thread (Sync.failure). None: nothing is wrong.
+    problem: Exception | None = None
 
 
 @dataclass(frozen=True)

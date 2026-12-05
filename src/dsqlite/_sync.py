@@ -13,7 +13,7 @@ from msqlite import Database
 
 from ._bucket import Bucket
 from ._local import Local
-from ._types import Change, SchemaMismatchError, Stamp, Stored, SyncResult, Usage
+from ._types import Change, SchemaMismatchError, Stamp, Stored, SyncResult, SyncStatus, Trigger, Usage
 
 log = logging.getLogger("dsqlite")
 
@@ -231,7 +231,7 @@ class Sync:
         nothing if the background thread is not running.
         """
         if self._worker is not None:
-            self._worker.wake()
+            self._worker.wake("manual")
 
     def raise_if_failed(self) -> None:
         """Raise the exception that ended the background thread, if one did."""
@@ -242,6 +242,22 @@ class Sync:
     def failure(self) -> Exception | None:
         """The exception that ended the background thread, or None while it runs (or was never started)."""
         return None if self._worker is None else self._worker._failure
+
+    @property
+    def status(self) -> SyncStatus:
+        """How the background syncing is doing, as of now (see SyncStatus). It reads the local database, and makes no request."""
+        unpushed = self._local.has_unpushed()
+        worker = self._worker
+        if worker is None:
+            return SyncStatus(unpushed=unpushed)
+        return SyncStatus(
+            running=worker.is_alive(),
+            syncing=worker._syncing,
+            last_synced=worker._last_synced,
+            last_trigger=worker._last_trigger,
+            unpushed=unpushed,
+            problem=worker._failure or worker._postponed,
+        )
 
     def __enter__(self) -> Self:
         self.start()
@@ -267,6 +283,13 @@ class _Worker(threading.Thread):
         self._pub: Pub | None = None
         self._sub: Sub | None = None
         self._failure: Exception | None = None
+        # for Sync.status
+        self._syncing = False  # in a cycle
+        self._last_synced: float | None = None  # when the last cycle that reached the bucket ended
+        self._last_trigger: Trigger | None = None  # what made that cycle run
+        self._trigger: Trigger = "start"  # what makes the next cycle run
+        self._wake_trigger: Trigger = "manual"  # what set _wake
+        self._postponed: Exception | None = None  # why the last cycle was postponed, if it was
 
     def run(self) -> None:
         """Sync and wait in turn until stop() is called or a fault ends the thread."""
@@ -284,18 +307,24 @@ class _Worker(threading.Thread):
 
     def _cycle(self) -> None:
         """One sync, and the notifications once the bucket has been reached."""
+        self._syncing = True
         try:
             self._sync.sync()
             if self._sync._notifications:
                 self._notify()
+            self._last_synced, self._last_trigger, self._postponed = time.time(), self._trigger, None
         except BotoCoreError as e:
             # Being offline is a normal state: local reads and writes carry on, and the next cycle tries again.
+            self._postponed = e
             log.warning(f"sync postponed, AWS could not be reached: {e}")
         except ClientError as e:
             if not _is_transient(e):
                 raise
             # So is being refused for a reason that passes, e.g. throttling or credentials that are being renewed.
+            self._postponed = e
             log.warning(f"sync postponed, AWS refused the request for now: {e}")
+        finally:
+            self._syncing = False
 
     def _notify(self) -> None:
         """Start Pub/Sub once the bucket has been reached, and fail if either has."""
@@ -312,14 +341,15 @@ class _Worker(threading.Thread):
         self._pub.raise_if_failed()
         self._sub.raise_if_failed()
 
-    def wake(self) -> None:
-        """End the wait for something to sync (called on any thread)."""
+    def wake(self, trigger: Trigger) -> None:
+        """End the wait for something to sync, because of this (called on any thread)."""
+        self._wake_trigger = trigger
         self._wake.set()
 
     def _on_message(self, message: dict[str, Any]) -> None:
         """A notification has arrived (on the subscriber's thread): wake the thread if another replica sent it."""
         if message.get("replica") != self._sync.replica:
-            self.wake()
+            self.wake("notification")
 
     def publish(self, key: str) -> None:
         """Tell the other replicas that this one has pushed the object ``key`` (if the notifications have started)."""
@@ -327,13 +357,16 @@ class _Worker(threading.Thread):
             self._pub.publish({"replica": self._sync.replica, "key": key})
 
     def _wait(self) -> None:
-        """Wait for a peer's notification, a local change, or the poll interval."""
+        """Wait for a peer's notification, the application's request, a local change, or the poll interval, and note which it was."""
         deadline = time.monotonic() + self._sync._poll_s
+        self._trigger = "poll"  # unless something ends the wait before the interval has passed
         while not self._stop_event.is_set() and time.monotonic() < deadline:
             if self._wake.wait(min(self._sync._local_poll_s, max(0.0, deadline - time.monotonic()))):
                 self._wake.clear()
+                self._trigger = self._wake_trigger
                 return
             if self._sync._local.has_unpushed():
+                self._trigger = "local"
                 return
 
     def stop(self) -> None:

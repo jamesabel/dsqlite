@@ -11,7 +11,7 @@ import pytest
 from awsimple import Pub, S3Access
 from botocore.exceptions import ClientError, EndpointConnectionError
 
-from dsqlite import ReplicaIdConflictError, Stored, Sync, Usage
+from dsqlite import ReplicaIdConflictError, Stored, Sync, SyncResult, SyncStatus, Usage
 from dsqlite._bucket import Bucket, load
 
 from .helpers import FAST, client_error, execute, make_database, offline_error, rows, wait_for
@@ -299,6 +299,7 @@ def test_background_sync_is_woken_by_a_notification(tmp_path: Path, bucket: str)
         time.sleep(2.0)  # let both subscriptions finish being set up
         a.execute("INSERT INTO files VALUES ('x', 1, NULL)")
         wait_for(lambda: b.rows() == [("x", 1, None)], timeout_s=60.0)
+        wait_for(lambda: b.sync.status.last_trigger == "notification")
     finally:
         a.sync.stop()
         b.sync.stop()
@@ -462,3 +463,61 @@ def test_the_background_thread_survives_being_offline_when_the_notifications_sta
         assert a.sync.failure is None
     finally:
         a.sync.stop()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_status_follows_the_background_syncing(tmp_path: Path, bucket: str, monkeypatch: pytest.MonkeyPatch, thread_failure_expected: None) -> None:
+    a = Replica(tmp_path, bucket, "a", notifications=False, **FAST)
+    assert a.sync.status == SyncStatus()  # not started, and nothing to push
+    a.execute("INSERT INTO files VALUES ('x', 1, NULL)")
+    assert a.sync.status == SyncStatus(unpushed=True)
+    before = time.time()
+    a.sync.start()
+    wait_for(lambda: a.sync.status.last_synced is not None and not a.sync.status.unpushed)
+    status = a.sync.status
+    assert status.running and status.problem is None
+    assert status.last_synced is not None and before <= status.last_synced <= time.time()
+
+    failures: list[Exception] = [offline_error()]
+    fail_keys(monkeypatch, failures)
+    wait_for(lambda: isinstance(a.sync.status.problem, EndpointConnectionError))  # offline: postponed, and still running
+    offline = a.sync.status
+    assert offline.running and offline.last_synced is not None  # when it last did sync is kept
+    synced_before = offline.last_synced
+    failures.clear()
+    wait_for(lambda: a.sync.status.problem is None)  # back: the problem is gone
+    assert (a.sync.status.last_synced or 0) > synced_before
+    wait_for(lambda: not a.sync.status.syncing)
+    with monkeypatch.context() as patch:
+        patch.setattr(a.sync, "sync", lambda: time.sleep(0.5) or SyncResult())  # a cycle that takes a while
+        a.sync.wake()
+        wait_for(lambda: a.sync.status.syncing)
+
+    failures.append(ZeroDivisionError("a fault"))
+    wait_for(lambda: not a.sync.status.running)
+    stopped = a.sync.status
+    assert isinstance(stopped.problem, ZeroDivisionError) and stopped.problem is a.sync.failure
+    assert not stopped.syncing
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_status_says_what_made_the_background_thread_sync(tmp_path: Path, bucket: str) -> None:
+    # No notifications and a poll interval far longer than the test, so each sync here has one known cause.
+    a = Replica(tmp_path, bucket, "a", notifications=False, poll_s=3600.0, local_poll_s=0.05)
+    assert a.sync.status.last_trigger is None
+    with a.sync:
+        wait_for(lambda: a.sync.status.last_trigger == "start")
+        started = a.sync.status.last_synced
+        assert started is not None
+        a.execute("INSERT INTO files VALUES ('x', 1, NULL)")
+        wait_for(lambda: a.sync.status.last_trigger == "local")
+        pushed = a.sync.status.last_synced
+        assert pushed is not None and pushed > started and not a.sync.status.unpushed
+        time.sleep(0.3)
+        assert a.sync.status.last_synced == pushed  # nothing makes it sync again
+        a.sync.wake()
+        wait_for(lambda: a.sync.status.last_trigger == "manual")
+        assert (a.sync.status.last_synced or 0) > pushed  # a manual sync is a sync: the time is the time of the latest
+    polling = Replica(tmp_path, bucket, "b", notifications=False, **FAST)
+    with polling.sync:
+        wait_for(lambda: polling.sync.status.last_trigger == "poll")

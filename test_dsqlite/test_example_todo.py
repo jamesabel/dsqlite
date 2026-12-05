@@ -519,21 +519,23 @@ def test_the_selected_item_is_the_one_whose_box_is_checked(window: TodoWindow) -
     window._store.add("milk", "", "")
     window._store.add("eggs", "", "")
     window.refresh()
-    milk, eggs = window._items
+    # The two were added in the same millisecond, and which is listed first is then not defined (see dsqlite's uuid7()),
+    # so they are named by where they are listed.
+    first, second = window._items
     assert window.selected() is None
     assert _checked(window) == [False, False]
     window._table.item(1, 0).setCheckState(Qt.CheckState.Checked)  # as the user checking the box
-    assert window.selected() == eggs
+    assert window.selected() == second
     assert _checked(window) == [False, True]
     assert _highlighted(window) == [False, True]  # the row is highlighted too
     window._table.item(0, 0).setCheckState(Qt.CheckState.Checked)  # checking another box moves the selection
-    assert window.selected() == milk
+    assert window.selected() == first
     assert _checked(window) == [True, False]
     window._table.cellClicked.emit(1, 2)  # as a click anywhere else in a row
-    assert window.selected() == eggs
+    assert window.selected() == second
     assert _checked(window) == [False, True]
     window._table.setCurrentCell(0, 2)  # as moving with the keyboard
-    assert window.selected() == milk
+    assert window.selected() == first
     window._table.item(0, 0).setCheckState(Qt.CheckState.Unchecked)  # unchecking selects nothing
     assert window.selected() is None
     assert _checked(window) == [False, False]
@@ -543,10 +545,10 @@ def test_the_selected_item_is_the_one_whose_box_is_checked(window: TodoWindow) -
     window._table.item(1, 0).setCheckState(Qt.CheckState.Checked)
     window._store.add("bread", "", "")
     window.refresh()
-    assert window.selected() == eggs  # kept when the table is filled again
+    assert window.selected() == second  # kept when the table is filled again
     window.delete()
     assert window.selected() is None
-    assert [item.title for item in window._items] == ["milk", "bread"]
+    assert sorted(item.title for item in window._items) == sorted([first.title, "bread"])  # the selected one is gone
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
@@ -882,16 +884,16 @@ def test_clicking_the_boxes_and_rows_with_the_mouse_selects_and_clears_and_only_
     window.refresh()
     window.show()
     application.processEvents()
-    milk, eggs = window._items
+    first, second = window._items  # named by where they are listed (see the test above)
     steps = [
-        ((0, 0), milk, [True, False]),  # check the box of milk
+        ((0, 0), first, [True, False]),  # check the box of the first
         ((0, 0), None, [False, False]),  # uncheck it: nothing is selected, and no row is highlighted
-        ((1, 0), eggs, [False, True]),
-        ((0, 0), milk, [True, False]),  # the box of the other row
+        ((1, 0), second, [False, True]),
+        ((0, 0), first, [True, False]),  # the box of the other row
         ((0, 0), None, [False, False]),
-        ((1, 1), eggs, [False, True]),  # a click in a row, not on its box
+        ((1, 1), second, [False, True]),  # a click in a row, not on its box
         ((1, 0), None, [False, False]),  # and its box unchecks it
-        ((1, 2), eggs, [False, True]),  # the same row again, after it was cleared
+        ((1, 2), second, [False, True]),  # the same row again, after it was cleared
     ]
     for (row, column), selected, marks in steps:
         _click(window, application, row, column)
@@ -899,9 +901,9 @@ def test_clicking_the_boxes_and_rows_with_the_mouse_selects_and_clears_and_only_
         assert _checked(window) == _highlighted(window) == marks
         assert window._table.selectedIndexes() == []  # the table's own selection is never used
     window._table.item(1, 0).setCheckState(Qt.CheckState.Unchecked)
-    window._store.set_finished(milk.id, True)
+    window._store.set_finished(first.id, True)
     window.refresh()
-    assert [item.title for item in window._items] == ["eggs", "milk"]  # a finished item is listed last
+    assert window._items[0].id == second.id and window._items[1].id == first.id  # a finished item is listed last
     assert window._table.item(1, 1).foreground().color() == QColor("gray")  # finished and not selected: gray
     _click(window, application, 1, 0)
     assert _highlighted(window) == [False, True]

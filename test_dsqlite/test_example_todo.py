@@ -12,18 +12,18 @@ import logging
 import os
 import subprocess
 import sys
-import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 from awsimple import BucketNotFound, S3Access, S3BucketAlreadyExistsNotOwnedByYou
-from botocore.exceptions import ClientError, EndpointConnectionError
-from msqlite import Database
+from botocore.exceptions import ClientError
 
 from dsqlite import Sync, Usage
+
+from .helpers import client_error, make_database, offline_error, wait_for
 
 platformdirs = pytest.importorskip("platformdirs")
 pytest.importorskip("balsa")
@@ -70,15 +70,9 @@ qWarning("a Qt warning")
 """
 
 
-def _wait_for(condition: Callable[[], bool], timeout_s: float = 30.0) -> None:
-    deadline = time.monotonic() + timeout_s
-    while not condition():
-        assert time.monotonic() < deadline, "timed out"
-        time.sleep(0.05)
-
-
 def _access_denied() -> ClientError:
-    return ClientError({"Error": {"Code": "AccessDenied", "Message": "Access Denied"}}, "CreateBucket")
+    """AWS refusing to create a bucket."""
+    return client_error("AccessDenied", 403, "CreateBucket")
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
@@ -101,16 +95,15 @@ def preferences(tmp_path: Path) -> TodoPreferences:
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
 @pytest.fixture
-def window(application: QApplication, preferences: TodoPreferences, monkeypatch: pytest.MonkeyPatch) -> Iterator[TodoWindow]:
+def window(application: QApplication, preferences: TodoPreferences, monkeypatch: pytest.MonkeyPatch, thread_failure_expected: None) -> Iterator[TodoWindow]:
     """The todo window, after its syncing has stopped because the bucket of the preferences does not exist."""
-    monkeypatch.setattr("threading.excepthook", lambda args: None)  # the missing bucket is expected to end the sync thread
     # No test may open a real message box, which would wait for an answer for ever: unless a test says otherwise, the
     # offer to create the bucket is declined.
     monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text: QMessageBox.StandardButton.No)
     todo_window = TodoWindow(preferences, QIcon())
     todo_window._timer.stop()  # the tests call refresh() themselves
     try:
-        _wait_for(lambda: todo_window._sync.failure is not None)
+        wait_for(lambda: todo_window._sync.failure is not None)
         yield todo_window
     finally:
         todo_window.close_session()
@@ -126,7 +119,7 @@ def test_default_database_file_is_in_the_platform_data_directory() -> None:
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
 def test_store_adds_edits_finishes_and_deletes_items(tmp_path: Path) -> None:
-    db = Database(tmp_path / "db.sqlite")
+    db = make_database(tmp_path)
     try:
         store = TodoStore(db)
         store.add("milk", "two litres", "ann")
@@ -156,10 +149,8 @@ def test_times_are_stored_as_utc_and_shown_as_local_time() -> None:
 @pytest.mark.parametrize("unpushed_change", [False, True])
 def test_bucket_is_missing_recognizes_a_sync_that_found_no_bucket(tmp_path: Path, unpushed_change: bool) -> None:
     # With nothing to push the sync first lists the bucket, otherwise it first writes to it: the two fail differently.
-    db = Database(tmp_path / "db.sqlite")
+    db = make_database(tmp_path, "CREATE TABLE item (id TEXT PRIMARY KEY)")
     try:
-        with db.write() as tx:
-            tx.execute("CREATE TABLE item (id TEXT PRIMARY KEY)")
         sync = Sync(db, f"dsqlite-test-{uuid.uuid4().hex}", "list", ["item"], notifications=False)
         if unpushed_change:
             with db.write() as tx:
@@ -190,8 +181,8 @@ def test_create_bucket_creates_the_bucket_and_accepts_one_that_already_exists(pr
     ("failure", "said"),
     [
         (S3BucketAlreadyExistsNotOwnedByYou("taken"), "another AWS account"),  # the bucket already exists, and is someone else's
-        (_access_denied(), "AccessDenied: Access Denied"),
-        (EndpointConnectionError(endpoint_url="https://s3.amazonaws.com"), "Could not connect"),
+        (_access_denied(), "AccessDenied: AccessDenied"),
+        (offline_error(), "Could not connect"),
         (RuntimeError("no region given"), "no region given"),
     ],
 )
@@ -221,7 +212,7 @@ def test_window_creates_the_missing_bucket_when_the_user_agrees_and_syncs_again(
     s3 = S3Access(preferences.bucket)
     assert s3.bucket_exists()
     window._store.add("milk", "", "")
-    _wait_for(lambda: len(s3.keys(f"{preferences.list_name}/changes/")) > 0)  # the new session has pushed the item
+    wait_for(lambda: len(s3.keys(f"{preferences.list_name}/changes/")) > 0)  # the new session has pushed the item
     assert window._sync.failure is None
     window.refresh()
     assert len(questions) == 1
@@ -342,7 +333,7 @@ def test_window_shows_the_usage_of_every_session(window: TodoWindow, preferences
     monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text: QMessageBox.StandardButton.Yes)
     window.refresh()  # creates the bucket and starts a new session
     window._store.add("milk", "", "")
-    _wait_for(lambda: window.usage().uploads == 2)  # this replica's registration and the item
+    wait_for(lambda: window.usage().uploads == 2)  # this replica's registration and the item
     usage = window.usage()
     assert usage.tier1_requests > before.tier1_requests  # the closed session's requests are still counted
     assert usage.uploaded_bytes > 0

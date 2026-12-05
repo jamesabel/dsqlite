@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 
 
 def now() -> str:
+    """The current time as it is stored."""
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 

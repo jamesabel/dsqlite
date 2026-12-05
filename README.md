@@ -1,3 +1,7 @@
+![Tests](https://github.com/jamesabel/dsqlite/actions/workflows/tests.yml/badge.svg)
+![Coverage](https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/jamesabel/0aa11c6523cdc90977793abbd030afdd/raw/coverage.json)
+![License](https://img.shields.io/github/license/jamesabel/dsqlite)
+
 # dsqlite
 
 Row-level last-write-wins sync of a local SQLite database through an S3 bucket, built on

@@ -40,4 +40,27 @@ jobs:
           enable-cache: true
       # Wheels only: nothing is built from source. AWS is mocked with moto (see test_dsqlite/conftest.py).
       - run: uv sync --locked --no-build
-      - run: uv run pytest --cov=dsqlite --cov-report=term
+      - name: Run tests with coverage
+        if: matrix.python-version == '3.15'
+        run: |
+          set -o pipefail
+          uv run pytest --cov=dsqlite --cov-report=term | tee coverage.txt
+          COVERAGE=$(grep "^TOTAL" coverage.txt | awk '{print $NF}' | tr -d '%')
+          echo "COVERAGE=$COVERAGE" >> $GITHUB_ENV
+      - name: Run tests
+        if: matrix.python-version != '3.15'
+        run: uv run pytest
+      # The coverage badge in README.md reads this gist. Needs the repository secret GIST_TOKEN: a token that may
+      # write gists.
+      - name: Update coverage badge
+        if: matrix.python-version == '3.15' && github.ref == 'refs/heads/main'
+        uses: schneegans/dynamic-badges-action@v1.9.0
+        with:
+          auth: ${{ secrets.GIST_TOKEN }}
+          gistID: 0aa11c6523cdc90977793abbd030afdd
+          filename: coverage.json
+          label: coverage
+          message: ${{ env.COVERAGE }}%
+          valColorRange: ${{ env.COVERAGE }}
+          minColorRange: 50
+          maxColorRange: 100

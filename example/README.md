@@ -27,6 +27,7 @@ and syncing restarts.
 | List name | The name of the list in the bucket, so one bucket can hold several lists (default `todo`) |
 | Database file | The local database file (default `<list name>.sqlite` in the per-user data directory, see below) |
 | AWS profile | The AWS profile to use (default: the default credentials) |
+| Poll interval | How often to look for other computers' changes when no notification arrives, in seconds, minutes or hours (default 60 seconds, from 5 seconds to 24 hours). Each look costs S3 requests |
 
 They are stored with the [pref](https://pypi.org/project/pref/) library, in `dsqlite_todo.db` in the per-user
 configuration directory (on Windows, `%LOCALAPPDATA%\<user name>\dsqlite_todo`: the application gives the local user
@@ -37,18 +38,35 @@ The default database file is in the per-user data directory that
 `%LOCALAPPDATA%\<user name>\dsqlite_todo`, on macOS `~/Library/Application Support/dsqlite_todo`, and on Linux
 `~/.local/share/dsqlite_todo` (or under `$XDG_DATA_HOME`).
 
+Only one instance runs at a time for each user of a computer. Starting the application again shows the window of the
+one that is running, and the new one ends.
+
+The application also remembers how it looked: the position and size of the window and of the history dialog, the tab
+that was shown and the widths of the columns are kept with the preferences, and restored the next time it starts.
+
 ## AWS usage
 
-The **AWS usage** tab shows what this computer's syncing has used of S3 since the application was started: the
-number and size of the uploads and downloads, the other requests (bucket listings and the checks of what was
-written), and an estimate of what they cost. The numbers are dsqlite's `Sync.usage`; the estimate uses list prices
-of S3 Standard in us-east-1 (in `usage.py`) and leaves out storage, the free tier and the notifications (SNS, SQS
-and DynamoDB), so the AWS bill is what counts.
+The **AWS usage** tab shows what this computer's syncing has used of S3 since the application was started, with an
+estimate of what each costs:
+
+| Row | What it counts |
+|---|---|
+| Uploads | The objects written to the bucket, and their size |
+| Downloads | The objects read from the bucket, and their size |
+| Bucket listings | The requests that look for other computers' changes |
+| Upload checks | The requests that read back what an upload wrote |
+| Total | The four rows above |
+| Storage, per month | What the list holds in the bucket, from every computer, and what keeping it costs each month |
+
+The storage is a monthly rate, so it is not in the total. It is measured in the background: at the start, after each
+upload or download, and every ten minutes (a measurement is itself a bucket listing). The numbers are dsqlite's
+`Sync.usage` and `Sync.stored()`; the estimates use list prices of S3 Standard in us-east-1 (in `usage.py`) and
+leave out the free tier and the notifications (SNS, SQS and DynamoDB), so the AWS bill is what counts.
 
 The application always notifies the other computers of its changes, which uses SNS, SQS and DynamoDB as well as S3,
 so the AWS credentials need access to those too. Changes then arrive within seconds. For a notification that does
-not arrive, the application also looks for changes once a minute, and no more often since every look costs S3
-requests.
+not arrive, the application also looks for changes at the poll interval of the preferences: once a minute unless
+changed, since every look costs S3 requests.
 
 ## Logging
 
@@ -70,8 +88,10 @@ The application is the package `example/todo`:
 | `session.py` | `Session`: the local database and its `dsqlite.Sync` |
 | `bucket.py` | Recognizing a missing bucket, and creating it |
 | `logs.py` | Logging with Balsa |
-| `usage.py` | The AWS usage as rows of numbers, sizes and estimated costs |
-| `widgets.py` | What the user interface shares: a read-only table and a form dialog |
+| `instance.py` | `SingleInstance`: one running instance per user of a computer |
+| `storage.py` | `StorageMeter`: what the list holds in the bucket, measured in the background |
+| `usage.py` | The AWS usage and storage as rows of numbers, sizes and estimated costs |
+| `widgets.py` | What the user interface shares: a read-only table, a form dialog, and saving and restoring positions and column widths |
 | `dialogs.py`, `usage_tab.py`, `window.py` | The user interface |
 | `app.py`, `__main__.py` | The application and its system tray icon |
 
@@ -81,6 +101,10 @@ The application is the package `example/todo`:
   and `sync.start()` lines in `Session` (`session.py`).
 - The window shows other computers' changes simply by rereading the local table on a timer.
 - Items use a version 7 UUID primary key (`dsqlite.uuid7()`), so items created on different computers never collide.
+- The selected item is the one whose box, in the first column, is checked. Check a box or click anywhere in a row
+  to select it; uncheck the box to select nothing. **Edit**, **Finish / reopen**, **Delete** and **History** act
+  on the selected item, and are disabled while none is selected.
+- **Sync** syncs now instead of at the next poll. It is disabled while syncing has stopped.
 - **History** lists every recorded write of the selected item, from any computer, and restores an earlier state.
 - If two computers edit the same item, the later edit wins as a whole row.
 - `TodoPreferences` is a `pref.Pref` subclass: assigning to an attribute writes it to the preferences database.

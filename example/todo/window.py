@@ -2,9 +2,9 @@
 
 import logging
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCloseEvent, QColor, QIcon
-from PySide6.QtWidgets import QDialog, QHBoxLayout, QMainWindow, QMessageBox, QPushButton, QTabWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QDialog, QHBoxLayout, QMainWindow, QMessageBox, QPushButton, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget
 
 from dsqlite import Sync, Usage
 
@@ -16,9 +16,12 @@ from .session import Session
 from .store import Item, TodoStore
 from .times import local_time
 from .usage_tab import UsageTab
-from .widgets import read_only_table, set_row
+from .widgets import read_only_table, restore_columns, restore_geometry, saved_columns, saved_geometry, set_row
 
-HEADERS = ("Title", "Description", "Assignee", "Created", "Modified", "Finished")
+# The first column holds the check box of the selected item.
+HEADERS = ("", "Title", "Description", "Assignee", "Created", "Modified", "Finished")
+CHECK_COLUMN = 0
+TITLE_COLUMN = 1
 REFRESH_MS = 1000  # between rereading the local table, which is how other computers' changes get shown
 
 log = logging.getLogger(APPLICATION_NAME)
@@ -38,20 +41,27 @@ class TodoWindow(QMainWindow):
         self._preferences = preferences
         self._session = Session(preferences)
         self._items: list[Item] = []
+        self._selected_id: str | None = None  # the id of the selected item, whose box is checked
         self._failure_shown = False
         self._usage_of_closed_sessions = Usage()
         self.setWindowTitle(APPLICATION_TITLE)
         self.setWindowIcon(icon)
         self.resize(900, 420)
 
-        self._table = read_only_table(HEADERS)
-        self._table.horizontalHeader().setStretchLastSection(True)
+        self._table = read_only_table(HEADERS, spacer=True)  # "Finished" is then no wider than the other columns
+        self._table.setShowGrid(False)  # no lines between the cells, which stand out as bars across the highlight of the selected row
+        self._selection_buttons: list[QPushButton] = []  # the buttons that act on the selected item
         self._table.doubleClicked.connect(self.edit)
+        self._table.itemChanged.connect(self._box_changed)
+        self._table.currentCellChanged.connect(self._row_entered)
+        self._table.cellClicked.connect(self._cell_clicked)
         self._usage_tab = UsageTab()
-        tabs = QTabWidget()
-        tabs.addTab(self._items_tab(), "Items")
-        tabs.addTab(self._usage_tab, "AWS usage")
-        self.setCentralWidget(tabs)
+        self._tabs = QTabWidget()
+        self._tabs.addTab(self._items_tab(), "Items")
+        self._tabs.addTab(self._usage_tab, "AWS usage")
+        self.setCentralWidget(self._tabs)
+        self._restore_layout()
+        self._select(None)  # nothing is selected at the start, also in an empty list, which refresh() does not fill
 
         # Other computers' changes arrive in the local table by themselves, so showing them is just rereading it.
         self._timer = QTimer(self)
@@ -60,19 +70,25 @@ class TodoWindow(QMainWindow):
         self.refresh()
 
     def _items_tab(self) -> QWidget:
-        """The tab of the items: a row of buttons above the table."""
+        """The tab of the items: a row of buttons above the table. The buttons that act on the selected item are noted (see _select())."""
         buttons = QHBoxLayout()
-        for label, action in (
-            ("Add", self.add),
-            ("Edit", self.edit),
-            ("Finish / reopen", self.toggle_finished),
-            ("Delete", self.delete),
-            ("History", self.history),
-            ("Preferences", self.preferences),
+        for label, action, needs_selection in (
+            ("Add", self.add, False),
+            ("Edit", self.edit, True),
+            ("Finish / reopen", self.toggle_finished, True),
+            ("Delete", self.delete, True),
+            ("History", self.history, True),
+            ("Sync", self.sync_now, False),
+            ("Preferences", self.preferences, False),
         ):
             button = QPushButton(label)
             button.clicked.connect(action)
             buttons.addWidget(button)
+            if needs_selection:
+                self._selection_buttons.append(button)
+            if action == self.sync_now:
+                button.setToolTip("Sync with the other computers now, instead of at the next poll")
+                self._sync_button = button
         buttons.addStretch()
         tab = QWidget()
         layout = QVBoxLayout(tab)
@@ -107,6 +123,7 @@ class TodoWindow(QMainWindow):
 
     def close_session(self) -> None:
         """Stop refreshing and syncing, and close the database: the application is ending."""
+        self.save_layout()
         self._timer.stop()
         self._session.close()
 
@@ -150,28 +167,68 @@ class TodoWindow(QMainWindow):
         self.statusBar().showMessage(f"s3://{self._preferences.bucket}/{self._preferences.list_name}, this computer is replica {self._sync.replica[:8]}")
         if self._show_failure():
             return
-        self._usage_tab.show_usage(self.usage())
+        self._sync_button.setEnabled(self._sync.failure is None)  # there is nothing to ask of syncing that has stopped
+        self._usage_tab.show_usage(self.usage(), self._session.storage.stored)
         items = self._store.items()
         if items == self._items:
             return
-        selected = self.selected()
         self._items = items
-        self._table.setRowCount(len(items))
-        for row, item in enumerate(items):
-            cells = set_row(self._table, row, (item.title, item.description, item.assignee, local_time(item.created), local_time(item.modified), local_time(item.finished)))
-            if item.finished is not None:  # gray, with the title struck out
-                for column, cell in enumerate(cells):
-                    font = cell.font()
-                    font.setStrikeOut(column == 0)
-                    cell.setFont(font)
-                    cell.setForeground(QColor("gray"))
-            if selected is not None and item.id == selected.id:
-                self._table.selectRow(row)
+        self._table.blockSignals(True)  # filling the table is not the user selecting
+        try:
+            self._table.setRowCount(len(items))
+            for row, item in enumerate(items):
+                cells = set_row(self._table, row, ("", item.title, item.description, item.assignee, local_time(item.created), local_time(item.modified), local_time(item.finished)))
+                cells[CHECK_COLUMN].setFlags(cells[CHECK_COLUMN].flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                if item.finished is not None:  # gray, with the title struck out
+                    for column, cell in enumerate(cells):
+                        font = cell.font()
+                        font.setStrikeOut(column == TITLE_COLUMN)
+                        cell.setFont(font)
+                        cell.setForeground(QColor("gray"))
+        finally:
+            self._table.blockSignals(False)
+        self._table.resizeColumnToContents(CHECK_COLUMN)
+        self._select(self._selected_id if any(item.id == self._selected_id for item in items) else None)  # the selection is kept if the item is still there
+
+    # the selection
 
     def selected(self) -> Item | None:
-        """The selected item, if one is."""
-        row = self._table.currentRow()
-        return self._items[row] if 0 <= row < len(self._items) else None
+        """The selected item, if one is: the one whose box is checked."""
+        return next((item for item in self._items if item.id == self._selected_id), None)
+
+    def _select(self, item_id: str | None) -> None:
+        """
+        Make this the selected item (None for no item): its box is the one that is checked, and its row is
+        highlighted. The buttons that act on the selected item are enabled only if there is one.
+        """
+        self._selected_id = item_id
+        for button in self._selection_buttons:
+            button.setEnabled(item_id is not None)
+        self._table.blockSignals(True)  # the changes made here are not the user's
+        try:
+            self._table.clearSelection()
+            for row, item in enumerate(self._items):
+                is_selected = item.id == item_id
+                self._table.item(row, CHECK_COLUMN).setCheckState(Qt.CheckState.Checked if is_selected else Qt.CheckState.Unchecked)
+                if is_selected:
+                    self._table.selectRow(row)
+        finally:
+            self._table.blockSignals(False)
+
+    def _box_changed(self, cell: QTableWidgetItem) -> None:
+        """The user checked a box, which selects its item, or unchecked the box of the selected item, which selects none."""
+        if cell.column() == CHECK_COLUMN:
+            self._select(self._items[cell.row()].id if cell.checkState() == Qt.CheckState.Checked else None)
+
+    def _row_entered(self, row: int, column: int, previous_row: int, previous_column: int) -> None:
+        """The user moved to another row, by the keyboard or the mouse: its item is selected."""
+        if row != previous_row and 0 <= row < len(self._items):
+            self._select(self._items[row].id)
+
+    def _cell_clicked(self, row: int, column: int) -> None:
+        """The user clicked in a row, which selects its item. A click in the box column is left to the box (see _box_changed())."""
+        if column != CHECK_COLUMN:
+            self._select(self._items[row].id)
 
     # what the buttons do
 
@@ -205,25 +262,52 @@ class TodoWindow(QMainWindow):
             self._store.delete(item.id)
             self.refresh()
 
+    def sync_now(self) -> None:
+        """Sync now, instead of at the next poll. The syncing itself stays in the background, so the window does not wait for it."""
+        self._sync.wake()
+
     def history(self) -> None:
         """Show the history of the selected item, from which an earlier state can be restored."""
         item = self.selected()
         if item is not None:
-            HistoryDialog(self, self._sync, item.id).exec()
+            HistoryDialog(self, self._sync, item.id, self._preferences).exec()
             self.refresh()
+
+    # where things are
+
+    def save_layout(self) -> None:
+        """Keep where the window is, which tab is shown and how wide the columns are, in the preferences."""
+        self._preferences.window_geometry = saved_geometry(self)
+        self._preferences.window_tab = self._tabs.currentIndex()
+        self._preferences.items_columns = saved_columns(self._table)
+        self._preferences.usage_columns = self._usage_tab.saved_columns()
+
+    def _restore_layout(self) -> None:
+        """Put everything where save_layout() last found it. The first time there is nothing to restore, and it stays as built."""
+        restore_geometry(self, self._preferences.window_geometry)
+        self._tabs.setCurrentIndex(self._preferences.window_tab)
+        restore_columns(self._table, self._preferences.items_columns)
+        self._usage_tab.restore_columns(self._preferences.usage_columns)
 
     # showing and hiding
 
     def toggle_visible(self) -> None:
         """Hide the window if it is shown, else show it in front."""
         if self.isVisible():
+            self.save_layout()
             self.hide()
         else:
-            self.show()
-            self.raise_()
-            self.activateWindow()
+            self.show_in_front()
+
+    def show_in_front(self) -> None:
+        """Show the window, restored if it is minimized, in front of the other windows."""
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
+        self.raise_()
+        self.activateWindow()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """Closing the window keeps the application in the system tray; Quit is in the tray menu."""
         event.ignore()
+        self.save_layout()
         self.hide()

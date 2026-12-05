@@ -87,6 +87,9 @@ addition to S3, and the credentials need access to them. With `Sync(..., notific
 Credentials come from the usual AWS configuration, or pass `profile_name`, `aws_access_key_id`,
 `aws_secret_access_key` and `region_name`.
 
+`sync.wake()` asks the background thread to sync now instead of at its next poll, for a "sync now" button. It
+returns at once.
+
 ## Usage and cost
 
 `sync.usage` is what the `Sync` has used of S3 that AWS charges for, since it was created, on every thread:
@@ -100,7 +103,17 @@ usage.tier2_requests                     # requests priced as GET: the downloads
 ```
 
 It has no prices, which differ by region and change, and it does not count the notifications (SNS, SQS and
-DynamoDB). Two `Usage` values add up with `+`. The [todo example](example/README.md) turns it into an estimated cost.
+DynamoDB). Two `Usage` values add up with `+`.
+
+`sync.stored()` asks S3 what the database holds in the bucket, from every replica, which is what AWS charges storage
+for:
+
+```python
+stored = sync.stored()
+stored.objects, stored.size              # the number of objects, and their (compressed) size in bytes
+```
+
+The [todo example](example/README.md) turns both into estimated costs.
 
 ## Errors
 

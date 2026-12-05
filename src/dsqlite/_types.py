@@ -71,6 +71,14 @@ class Usage:
         return type(self)(*(mine + theirs for mine, theirs in zip(astuple(self), astuple(other), strict=True)))
 
 
+@dataclass(frozen=True)
+class Stored:
+    """What a database holds in its bucket, from every replica: what AWS charges storage for."""
+
+    objects: int = 0  # the objects: registrations, change objects and snapshots
+    size: int = 0  # their size in bytes, as stored (compressed)
+
+
 class DSQLiteError(Exception):
     """Base class for dsqlite errors."""
 

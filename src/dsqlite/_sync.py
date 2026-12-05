@@ -13,7 +13,7 @@ from msqlite import Database
 
 from ._bucket import Bucket
 from ._local import Local
-from ._types import Change, SchemaMismatchError, Stamp, SyncResult, Usage
+from ._types import Change, SchemaMismatchError, Stamp, Stored, SyncResult, Usage
 
 log = logging.getLogger("dsqlite")
 
@@ -88,6 +88,14 @@ class Sync:
     def usage(self) -> Usage:
         """What this Sync has used of S3 that AWS charges for, since it was created, by every thread."""
         return self._bucket.usage()
+
+    def stored(self) -> Stored:
+        """
+        What the database holds in the bucket, from every replica: the number of objects and their size, which is
+        what AWS charges storage for. It asks S3 (a listing request per 1000 objects, counted in ``usage``), so it
+        raises if the bucket cannot be reached. It may be called on any thread.
+        """
+        return self._bucket.stored()
 
     # one cycle
 
@@ -216,6 +224,15 @@ class Sync:
             worker.stop()
             worker.raise_if_failed()
 
+    def wake(self) -> None:
+        """
+        Ask the background thread to sync now instead of at its next poll, e.g. because the user asked for it. It
+        returns at once: the sync happens on the background thread, after the cycle it is in if it is in one. It does
+        nothing if the background thread is not running.
+        """
+        if self._worker is not None:
+            self._worker.wake()
+
     def raise_if_failed(self) -> None:
         """Raise the exception that ended the background thread, if one did."""
         if self._worker is not None:
@@ -295,10 +312,14 @@ class _Worker(threading.Thread):
         self._pub.raise_if_failed()
         self._sub.raise_if_failed()
 
+    def wake(self) -> None:
+        """End the wait for something to sync (called on any thread)."""
+        self._wake.set()
+
     def _on_message(self, message: dict[str, Any]) -> None:
         """A notification has arrived (on the subscriber's thread): wake the thread if another replica sent it."""
         if message.get("replica") != self._sync.replica:
-            self._wake.set()
+            self.wake()
 
     def publish(self, key: str) -> None:
         """Tell the other replicas that this one has pushed the object ``key`` (if the notifications have started)."""

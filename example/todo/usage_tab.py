@@ -1,15 +1,16 @@
-"""The "AWS usage" tab: the transfers of the syncing, their size and their estimated cost."""
+"""The "AWS usage" tab: what the syncing has done and what the bucket holds, with their size and estimated cost."""
 
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
-from dsqlite import Usage
+from dsqlite import Stored, Usage
 
 from .usage import HEADERS, usage_rows
-from .widgets import read_only_table, set_row
+from .widgets import read_only_table, restore_columns, saved_columns, set_row
 
 NOTE = (
-    "What this computer's syncing has used of S3 since the application was started. The cost is an estimate from the list prices "
-    "of S3 Standard in us-east-1: it leaves out storage, the free tier and the notifications (SNS, SQS and DynamoDB). The AWS bill is what counts."
+    "What this computer's syncing has used of S3 since the application was started, and what the list holds in the bucket from every "
+    "computer, which costs the storage price each month. The costs are estimates from the list prices of S3 Standard in us-east-1: they "
+    "leave out the free tier and the notifications (SNS, SQS and DynamoDB). The AWS bill is what counts."
 )
 
 
@@ -18,24 +19,32 @@ class UsageTab(QWidget):
 
     def __init__(self) -> None:
         super().__init__()
-        self._shown: Usage | None = None
-        self._table = read_only_table(HEADERS, len(usage_rows(Usage())))
-        self._table.horizontalHeader().setStretchLastSection(True)
+        self._shown: tuple[Usage, Stored | None] | None = None
+        self._table = read_only_table(HEADERS, len(usage_rows(Usage())), spacer=True)
         note = QLabel(NOTE)
         note.setWordWrap(True)
         layout = QVBoxLayout(self)
         layout.addWidget(self._table)
         layout.addWidget(note)
         self.show_usage(Usage())
+        self._table.resizeColumnToContents(0)  # the names of the rows, in full, until the user's widths are restored
 
-    def show_usage(self, usage: Usage) -> None:
-        """Show this usage, if it is not what is shown already."""
-        if usage == self._shown:
+    def saved_columns(self) -> str:
+        """The widths of the table's columns, to keep in the preferences."""
+        return saved_columns(self._table)
+
+    def restore_columns(self, saved: str) -> None:
+        """Give the table's columns the widths that were saved."""
+        restore_columns(self._table, saved)
+
+    def show_usage(self, usage: Usage, stored: Stored | None = None) -> None:
+        """Show this usage and what the bucket holds (None if not measured yet), if they are not what is shown already."""
+        if (usage, stored) == self._shown:
             return
-        self._shown = usage
-        for row, usage_row in enumerate(usage_rows(usage)):
+        self._shown = (usage, stored)
+        for row, usage_row in enumerate(usage_rows(usage, stored)):
             set_row(self._table, row, usage_row.cells())
 
     def cells(self) -> list[list[str]]:
-        """The texts of the table, row by row."""
-        return [[self._table.item(row, column).text() for column in range(self._table.columnCount())] for row in range(self._table.rowCount())]
+        """The texts of the table, row by row, without the empty last column."""
+        return [[self._table.item(row, column).text() for column in range(len(HEADERS))] for row in range(self._table.rowCount())]

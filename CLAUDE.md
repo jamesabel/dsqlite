@@ -94,7 +94,8 @@ dsqlite's tables live in the application's database, created by `db.migrate(MIGR
   hold without tracking transaction boundaries.
 - **Bucket objects are never overwritten or deleted.** All writes go through `Bucket._put_once()`.
 - **One `S3Access` per thread** (an awsimple requirement); `Bucket.s3` is thread-local. `Bucket.usage()` (the public
-  `Sync.usage`) adds up the request counts awsimple keeps in each of them (`S3Access.usage`).
+  `Sync.usage`) adds up the request counts awsimple keeps in each of them (`S3Access.usage`). `Bucket.stored()` (the
+  public `Sync.stored()`) lists the database's objects for their number and size.
 - Offline (`BotoCoreError`) is a normal state, and so is a refusal by AWS that passes (`_is_transient()`: throttling,
   5xx, expired credentials): the background thread warns and retries, also while starting the notifications.
   Anything else ends the thread and is re-raised by `Sync.stop()` and `Sync.raise_if_failed()`.

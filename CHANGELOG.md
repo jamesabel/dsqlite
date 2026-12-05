@@ -10,9 +10,13 @@
 - Snapshots, for starting a new replica without replaying every change.
 - `history()` and `restore()` for the past states of a row.
 - `Sync.usage`: the S3 requests and bytes a `Sync` has used, which is what AWS charges for.
+- `Sync.wake()`: asks the background thread to sync now instead of at its next poll.
+- `Sync.stored()`: the number and size of the objects a database holds in the bucket, which is what AWS charges
+  storage for.
 - `uuid7()`: version 7 UUIDs for primary keys, on every supported Python.
 - Background sync, with push notifications between replicas through awsimple `Pub`/`Sub`.
-- `example/todo`: a distributed todo list as a PySide6 system tray application.
+- `example/todo`: a distributed todo list as a PySide6 system tray application, with the poll interval as a
+  preference and a tab of the AWS usage and monthly storage with their estimated cost.
 
 ### Performance
 

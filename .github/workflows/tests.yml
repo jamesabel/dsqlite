@@ -64,3 +64,26 @@ jobs:
           valColorRange: ${{ env.COVERAGE }}
           minColorRange: 50
           maxColorRange: 100
+
+  example:
+    # The tests of the todo example (test_dsqlite/test_example_todo.py). The test job skips them: they need the
+    # example dependency group, which is not installed there.
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # The same policy as the test job (see there for why 3.16 is not here yet).
+        python-version: ["3.12", "3.15"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+      # The tests run Qt without a display (QT_QPA_PLATFORM=offscreen), but Qt still loads these libraries.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+      # Not --no-build: sqlitedict and mttkinter publish no wheel and are built from source (see pyproject.toml).
+      - run: uv sync --locked --group example
+      # The test module is skipped whole if one of these is missing, which would pass with no test run.
+      - run: uv run --group example python -c "import balsa, humanize, platformdirs, pref, PySide6.QtWidgets, PySide6.QtNetwork, PySide6.QtTest"
+      - run: uv run --group example pytest test_dsqlite/test_example_todo.py

@@ -36,6 +36,8 @@ uv run --group example python -m example.todo   # the PySide6 todo list example,
 - mypy's compiled extension crashes on import under a pre-release interpreter. If `uv run mypy` exits with an access
   violation, check `uv run python -VV` and recreate the venv on a released Python
   (`uv venv --clear --python <path to python 3.15.x>`).
+- CI (`.github/workflows/tests.yml`) runs the todo example's tests in their own job, `example`, which installs the
+  `example` group; the `test` job skips them.
 - Supported and tested: Python 3.12 (minimum) and 3.15 (latest). 3.16 is not in the matrix because test
   dependencies (moto's pyyaml, and docker's pywin32 on Windows) have no 3.16 wheels; the comment in
   `.github/workflows/tests.yml` says when to add it.

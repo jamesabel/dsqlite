@@ -20,11 +20,15 @@ can be restored.
 - Not a merge of concurrent edits inside one row (version 1 replaces whole rows).
 - Not for sustained high write rates. SQLite serializes writers, and every push costs S3
   requests.
-- Not a schema migration tool. The schema of the synced tables is fixed for a database in a
-  bucket. An application that changes the schema starts over from scratch, on every machine:
-  it removes what dsqlite keeps in the local database (`start_over()`) and syncs again under
-  a name that nothing has synced under yet. dsqlite has no responsibility during a migration
-  other than being able to start over.
+- Not a schema migration tool. For a given table there is exactly one schema globally. It is
+  written in the bucket and available to all peers. If that schema changes, a peer must start
+  over from scratch with the new global schema: it changes its tables, removes what dsqlite
+  keeps in the local database (`start_over()`) and syncs again as a later schema version.
+  The change is made in the bucket by an explicit call (`change_schema()`), never by a sync.
+  dsqlite has no responsibility during a migration other than being able to start over.
+  A schema change is the nuclear option, and it is up to the application to manage it: it
+  should happen rarely, ideally never. When a schema changes, everything synced under the
+  prior schema is useless, and everything associated with it is deleted.
 
 **Assumed scale**: 2 to around 20 replicas (order of magnitude), databases up to a few GB, bursty
 writes, and sync latency of around zero to 10 seconds (order of magnitude) with notifications.

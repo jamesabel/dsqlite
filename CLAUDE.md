@@ -94,11 +94,26 @@ dsqlite's tables live in the application's database, created by `db.migrate(MIGR
   what detects two databases sharing a replica id (`ReplicaIdConflictError`).
 - **A committed seq range holds only whole transactions**, because SQLite serializes writers. That is what makes G5
   hold without tracking transaction boundaries.
-- **dsqlite takes no part in a schema migration** (the owner's decision, 2026-12-05). The schema of the synced
-  tables is fixed for a database in a bucket; a change of another schema is a `SchemaMismatchError`, not something
-  to hold or adapt. The application starts over: `start_over(db)` (`remove_all()` in `_sql.py`) removes dsqlite's
-  triggers, tables and migration record, and the next `Sync` baselines the rows as a new replica. `dsqlite_state.target`
-  ties the local state to one bucket and name (`TargetChangedError`).
+- **One schema globally, held in the bucket** (the owner's decision, 2026-12-05). `<name>/schemas/<version>` is
+  written once by the first replica of a version (`Bucket.put_schema()`); `Sync._check_schema()` runs before every
+  push and pull, compares this replica's columns with it once per run, and lists the versions every sync so that a
+  running replica learns of a newer one. Either mismatch is a `SchemaMismatchError`, which stops the offender
+  before it writes anything the others could not apply. Version 1 syncs under `<name>/`, a later version under
+  `<name>/v<version>/` (`Bucket._root`), so existing buckets are version 1 as they are.
+- **A schema change is the nuclear option** (the owner, 2026-12-05): everything synced under earlier versions is
+  useless and is deleted. Only `Sync.change_schema()` (`_check_schema(change=True)`) writes a version over earlier
+  ones; a sync with a version the bucket lacks raises `SchemaMismatchError` unless the bucket is empty, so a wrong
+  `schema_version` deletes nothing. Any greater version will do, not only the next (the owner: a peer may be away
+  for several changes). `Bucket.delete_version()` deletes each earlier version (a bucket from before schemas were
+  written counts as version 1, `Bucket.has_objects()`); the version's schema object goes last, so a deletion that
+  did not finish is seen and finished by the next replica of the new version, in a sync too.
+- **Rows found by the baseline get the least stamp** (`FOUND`, time 0 and counter 0), not the current time, so a
+  replica that starts with rows of its own never beats a synced write. Deletes found by the baseline get the
+  current time.
+- **dsqlite takes no part in a schema migration.** The application changes its tables, calls `start_over(db)`
+  (`remove_all()` in `_sql.py`: dsqlite's triggers, tables and migration record go) and creates its `Sync` with the
+  greater `schema_version`, and calls `change_schema()`; the rows are baselined as a new replica. `dsqlite_state.schema_version` and `.target` tie
+  the local state to one version, bucket and name (`SchemaMismatchError`, `TargetChangedError`).
 - **A constraint violation while applying is held, not raised** (`Sync._apply()` catches `sqlite3.IntegrityError`):
   the object waits, the peer is in `SyncResult.held`, and `_pull()` tries held peers again after the others for as
   long as a pass applies something. It must never end the background thread, or one object strands the replica.
@@ -115,6 +130,13 @@ dsqlite's tables live in the application's database, created by `db.migrate(MIGR
   5xx, expired credentials): the background thread warns and retries, also while starting the notifications.
   Anything else ends the thread and is kept for `Sync.failure` and `Sync.raise_if_failed()`, also after `Sync.stop()`,
   which does not raise. A bucket that does not exist is a `BucketNotFoundError` (`Bucket._found()`), which does not pass.
+- **`Sync.check()` is only ever called by the application** (the owner, 2026-12-05), reads only, and reports what
+  it finds as `CheckIssue`s instead of raising. `Local.check()` reads everything it needs in one read transaction
+  (`LocalCheck`) and `Sync._check_bucket()` compares the bucket with that under the sync lock, so writes and
+  syncs during a check are not mistaken for inconsistencies. The local conditions are `Table.check_sql()`.
+- The todo example's **Clear** is a schema change with the same schema: `Session.clear()` deletes the rows, starts
+  over and calls `change_schema()` with the next version (kept in the local table `todo_list_version`);
+  `Session.follow()` is what a computer does when its sync stops with `SchemaMismatchError`.
 - A push made before the notifications have started (the first of a run) is published once they have
   (`_Worker._unpublished`).
 - `_Worker._cycle()` calls the application's `on_sync` after its handlers for AWS being away, not inside them: an

@@ -16,7 +16,7 @@ No service runs anywhere: the bucket is the only thing the replicas share.
 - **Newest write wins**, per row. Writes are ordered by a hybrid logical clock, with ties broken by replica id.
 - **Atomic.** A local transaction is pushed whole, and a peer applies each pushed object in one transaction.
 - **Crash safe.** A crash loses no committed local change, and bucket objects are written once and never changed.
-  Only old snapshots are ever deleted.
+  Only old snapshots are deleted, and everything from before a schema change.
 - **History.** Every write of every row is kept, so an earlier state of a row can be restored.
 
 ## Quick start
@@ -69,7 +69,7 @@ current stamp, and is added to the history either way.
 <name>/snapshots/<time>-<replica id>.json.gz     full state, for starting a new replica
 ```
 
-Change objects are never deleted, so the bucket holds the complete history. A snapshot is uploaded every
+Change objects are not deleted until the schema changes, so the bucket holds the complete history since then. A snapshot is uploaded every
 `snapshot_every` change objects (default 1000, counted across runs of the application) or by `sync.snapshot()`.
 One replica's snapshot serves them all: a replica that finds one due first looks whether another has uploaded one
 since it started counting, and replicas differ a little in when theirs is due. A new replica starts from the newest snapshot
@@ -88,16 +88,46 @@ sync.restore("files", "a.txt", change.stamp)  # writes that state back as a new 
 A replica that started from a snapshot holds history from that point on. `sync.history(..., full=True)` also reads
 every change object in the bucket.
 
+## Checking
+
+`sync.check()` scans the local database and the bucket and checks that they are consistent, in both directions. It
+changes nothing, and dsqlite never runs it by itself: an application calls it when it wants to know, for example
+from a button or after restoring a backup.
+
+```python
+result = sync.check()
+if not result.ok:
+    for issue in result.issues:
+        print(issue)  # e.g. bucket: changes that this replica has pushed are not in the bucket (table "files", 1, e.g. 'x')
+```
+
+- The local database: SQLite's integrity check, the change-capture triggers, and every row of the synced tables
+  against what is recorded of it.
+- The bucket against the local database: the schema, every change this replica has pushed, and every change of
+  another replica that the local history has.
+- The local database against the bucket: no change of this replica in the bucket that the local history lacks (a
+  database file restored from a backup), and no row older than a change that has been applied.
+
+Each `CheckIssue` says where the fault is (`local` or `bucket`), what it is, and for which table and rows. What is
+only waiting to be pushed or pulled is counted (`unpushed`, `unpulled`), not reported as an issue. The check reads
+the synced tables whole and every change object in the bucket, so it is slow and costs requests for a large
+database, and syncing waits while it runs. `sync.check(bucket=False)` checks the local database alone, with no
+request.
+
 ## Notifications and AWS permissions
 
 While the background thread runs, each push is announced through awsimple `Pub`/`Sub`, so peers pull within
 seconds instead of waiting for the next poll (`poll_s`). This uses SNS, SQS and a DynamoDB table in
 addition to S3, and the credentials need access to them. With `Sync(..., notifications=False)` only S3 is used
 (`s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:ListBucket`, `s3:GetBucketLocation`) and peers are found by
-polling. Without `s3:DeleteObject` syncing works as before, but old snapshots stay in the bucket, with a warning.
+polling. Without `s3:DeleteObject` syncing works as before, but old snapshots, and what was synced under earlier
+schema versions, stay in the bucket, with a warning.
 
 Credentials come from the usual AWS configuration, or pass `profile_name`, `aws_access_key_id`,
 `aws_secret_access_key` and `region_name`.
+
+Each sync also lists the schema versions in the bucket (one more listing request), which is how a running replica
+learns that the schema has changed.
 
 `sync.wake()` asks the background thread to sync now instead of at its next poll, for a "sync now" button. It
 returns at once.
@@ -171,12 +201,32 @@ The [todo example](example/README.md) turns both into estimated costs.
 - A natural key is right only where the same key always means the same row and never changes, such as the name
   of a setting.
 - The whole row is replaced: two machines editing different columns of one row do not merge.
-- The schema of the synced tables is fixed for a database in a bucket, and the same on every replica. dsqlite takes
-  no part in a migration: an application that changes the schema starts over, on every computer. It calls
+- The synced tables have exactly one schema, on every replica, and the bucket holds it: the first replica to sync
+  writes it there (the columns of each table with their types, NOT NULL, defaults and primary key, and the
+  `CREATE TABLE` statement), and every other replica compares its own with it before it pushes or pulls anything.
+  `sync.global_schema()` reads it.
+- dsqlite takes no part in a migration. An application that changes the schema gives the new one the next
+  `schema_version` (1 unless given), and starts over, on every computer: it changes its tables, calls
   `dsqlite.start_over(db)`, which removes everything dsqlite keeps in the database (its triggers and tables, with
-  the history and the replica id) and leaves the application's tables alone, and then creates its `Sync` under a
-  `name` that nothing has synced under yet. The rows that are there are recorded as written at that moment. A
-  replica that meets a change of another schema raises `SchemaMismatchError`.
+  the history and the replica id) and leaves the application's tables alone, creates its `Sync` with the new
+  version, and calls `sync.change_schema()`. The version only has to be greater than the one before, so a computer
+  that was away for several schema changes goes straight to the newest.
+- `sync.change_schema()` is the only thing that makes a schema change in the bucket. On the first computer to call
+  it, it writes the new schema there and deletes everything that was synced under the earlier versions:
+  registrations, change objects, snapshots and the earlier schemas. On the others, which find the version there
+  with the same columns, it does nothing. `sync.sync()` and the background thread never make a schema change: a
+  `Sync` whose version the bucket does not have raises `SchemaMismatchError`, so a wrong `schema_version` alone
+  deletes nothing. (The first replica ever to sync a database writes its schema without being asked: there is
+  nothing to delete.) Call it before `sync.start()`: a background thread whose version the bucket does not have
+  ends with `SchemaMismatchError`. It needs the bucket, so a computer that is offline when it migrates calls it
+  again once it is online, and starts syncing after that.
+- A schema change is the nuclear option, and how to get through one is up to the application. Everything that was
+  synced before it is useless from then on. What carries over is only the rows that the application keeps in its
+  tables. Schema changes should be rare, ideally never.
+- A replica raises `SchemaMismatchError` when it syncs if the bucket has a newer version than its own (another
+  replica has changed the schema: this one must change to it and start over), or other columns under its version.
+  If two replicas publish a new version at the same time, the first one written stands and the other is compared
+  with it.
 - A local database syncs with one bucket and `name`. Creating a `Sync` on it for another raises
   `TargetChangedError`; `start_over(db)` is how it is moved.
 - Constraints other than the primary key are local. There are no transactions or constraints across machines.
@@ -184,7 +234,9 @@ The [todo example](example/README.md) turns both into estimated costs.
   is recorded as deleted. A unique index that is partial or on an expression can not be covered that way, so a table
   that has one is refused (`TableError`).
 - A table that is left out of `tables` is no longer recorded from then on. Its earlier history stays in the database.
-- A table that already has rows when `Sync` is first attached has them recorded as written at that moment.
+- Rows that a table already has when `Sync` is first attached (or after `start_over()`) are recorded as there
+  before any synced write. If another replica has synced a row with the same primary key, or deleted it, that wins;
+  rows that only this database has are sent to the others. Their history starts with a stamp of time 0.
 - Meant for 2 to around 20 replicas, databases up to a few GB and bursty writes, not sustained high write rates.
 - Requires Python 3.12 or later, SQLite 3.33 or later, and a UTF-8 database.
 

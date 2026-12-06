@@ -4,17 +4,17 @@ import logging
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from types import TracebackType
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from awsimple import Pub, Sub
 from botocore.exceptions import BotoCoreError, ClientError
 from msqlite import Database
 
-from ._bucket import Bucket
-from ._local import Local
-from ._types import Change, Stamp, Stored, SyncEvent, SyncResult, SyncStatus, Trigger, Usage
+from ._bucket import Bucket, wire_text
+from ._local import START_OVER, Local, LocalCheck
+from ._types import Change, CheckIssue, CheckResult, GlobalSchema, SchemaMismatchError, Stamp, Stored, SyncEvent, SyncResult, SyncStatus, Trigger, Usage, row_issue
 
 log = logging.getLogger("dsqlite")
 
@@ -29,6 +29,19 @@ def _is_transient(error: ClientError) -> bool:
     return status == 429 or status >= 500 or error.response.get("Error", {}).get("Code") in _TRANSIENT_CODES
 
 
+def _is_missing(error: ClientError) -> bool:
+    """True if S3 refused a read because there is no object with the key."""
+    return error.response.get("Error", {}).get("Code") in ("NoSuchKey", "404")
+
+
+def _change_issues(where: Literal["local", "bucket"], message: str, changes: Iterable[tuple[str, str]]) -> list[CheckIssue]:
+    """A CheckIssue per table for changes that have something wrong, each given as its table and key."""
+    by_table: dict[str, list[str]] = {}
+    for table, key in changes:
+        by_table.setdefault(table, []).append(key)
+    return [row_issue(where, message, table, keys) for table, keys in sorted(by_table.items())]
+
+
 class Sync:
     """
     Syncs tables of a local SQLite database with other replicas through an S3 bucket, row by row, newest write wins.
@@ -41,6 +54,11 @@ class Sync:
     :param bucket: an existing S3 bucket
     :param name: the name of this database in the bucket, shared by all its replicas (several databases can share a bucket)
     :param tables: the tables to sync; each needs a declared primary key and the same schema on every replica
+    :param schema_version: the application's version of the schema of the synced tables: 1, and one more each time
+        the application changes the schema. The bucket holds the schema of each version, and the greatest is the one
+        schema of every replica: a Sync with another raises SchemaMismatchError when it syncs. To change the schema,
+        an application changes its tables, starts over (start_over()), passes a greater version and calls
+        change_schema().
     :param poll_s: seconds between background pulls when no notification arrives. There is no default: each pull
         costs S3 requests, so how often is the application's decision. It can be changed at any time (``poll_s``).
     :param notifications: tell peers about each push, and listen for theirs, through awsimple Pub/Sub (SNS, SQS and
@@ -66,6 +84,7 @@ class Sync:
         tables: Sequence[str],
         *,
         poll_s: float,
+        schema_version: int = 1,
         notifications: bool = True,
         local_poll_s: float = 1.0,
         snapshot_every: int = 1000,
@@ -77,8 +96,10 @@ class Sync:
     ) -> None:
         aws = {"profile_name": profile_name, "aws_access_key_id": aws_access_key_id, "aws_secret_access_key": aws_secret_access_key, "region_name": region_name}
         self._aws: dict[str, Any] = {key: value for key, value in aws.items() if value is not None}
-        self._local = Local(db, tables, target=f"s3://{bucket}/{name}")
-        self._bucket = Bucket(bucket, name, self._aws)
+        self._bucket = Bucket(bucket, name, self._aws, schema_version)  # first: it checks the name and the version
+        self._local = Local(db, tables, target=f"s3://{bucket}/{name}", schema_version=schema_version)
+        self._schema_version = schema_version
+        self._schema_checked = False  # this run has found the bucket to have this version of the schema, with these columns
         self._channel = f"dsqlite-{bucket}-{name}"
         self._notifications = notifications
         self.poll_s = poll_s
@@ -124,11 +145,85 @@ class Sync:
         """Push local changes, then pull and apply the other replicas' changes. Raises if the bucket cannot be reached."""
         result = SyncResult()
         with self._lock:
-            self._push(result)
-            self._pull(result)
-            if self._snapshot_every and self._local.objects_since_snapshot() >= self._snapshot_due():
-                self._due_snapshot()
+            try:
+                self._check_schema()
+                self._push(result)
+                self._pull(result)
+                if self._snapshot_every and self._local.objects_since_snapshot() >= self._snapshot_due():
+                    self._due_snapshot()
+            except ClientError as e:
+                if not _is_missing(e):
+                    raise
+                # An object that was listed is gone. Objects are only deleted from under a replica by a schema
+                # change made meanwhile (Sync.change_schema() of another replica): if that is it, say so.
+                self._check_schema()  # raises SchemaMismatchError if the bucket has a newer version now
+                raise
         return result
+
+    def _check_schema(self, change: bool = False) -> None:
+        """
+        Make sure that this replica's schema is the one schema of the database: the greatest version in the bucket,
+        with the same columns. Raises SchemaMismatchError otherwise, before anything is pushed or pulled.
+
+        The first replica ever to sync a database writes its schema to the bucket. After that a version is only
+        written there, and what was synced before it deleted, if ``change`` says so (see change_schema()).
+        """
+        mine = self._schema_version
+        versions = self._bucket.schema_versions()  # every sync, to learn of a new version while running
+        if versions and versions[-1] > mine:
+            raise SchemaMismatchError(
+                f"the schema of this database in the bucket is now version {versions[-1]}, and this replica has version {mine}: change the tables to it, and start over (dsqlite.start_over())"
+            )
+        if self._schema_checked and not change:
+            return
+        earlier = list(versions)  # none is greater, so all but this one are earlier
+        if mine in versions:
+            earlier.remove(mine)
+        if mine > 1 and 1 not in versions and (change or mine not in versions) and self._bucket.has_objects(1):
+            earlier.append(1)  # what was synced before dsqlite wrote schemas is version 1 too
+        if mine not in versions:
+            if earlier and not change:
+                raise SchemaMismatchError(
+                    f"schema version {mine} is not in the bucket, which has what was synced as version {max(earlier)}. A schema change is made with Sync.change_schema(), which deletes that."
+                )
+            self._bucket.put_schema(self.replica, mine, self._local.schema)
+        theirs = self._bucket.get_schema(mine)
+        columns = {name: table["columns"] for name, table in self._local.schema.items()}
+        if {name: table["columns"] for name, table in theirs.items()} != columns:
+            raise SchemaMismatchError(f"the bucket has other tables or columns for schema version {mine} than this replica: {theirs} there, {self._local.schema} here. {START_OVER}")
+        # A schema change makes everything synced before it useless. What is left of it once the new version is in
+        # the bucket is deleted by whichever replica of the new version comes by.
+        for version in earlier:
+            self._bucket.delete_version(version)
+        self._schema_checked = True
+
+    def change_schema(self) -> None:
+        """
+        Make this Sync's schema the one schema of the database: write it to the bucket as its ``schema_version``,
+        and delete everything that was synced under the earlier versions, which is useless from then on. Every
+        replica of an earlier version raises SchemaMismatchError at its next sync.
+
+        This is the one way a schema change reaches the bucket: sync() never makes one, so a wrong
+        ``schema_version`` alone deletes nothing. It is what an application's migration calls after it has changed
+        its tables and started over (start_over()), on every computer: the first one makes the change, and on the
+        others, which find the version there with the same columns, it does nothing. Call it before start(): a
+        background thread whose version the bucket does not have ends with SchemaMismatchError. It asks S3, so it
+        raises if the bucket cannot be reached (a computer that is offline when it migrates calls it again later,
+        before it starts syncing); if it did not finish, call it again.
+        """
+        with self._lock:
+            self._check_schema(change=True)
+
+    def global_schema(self) -> GlobalSchema | None:
+        """
+        The schema of the synced tables as the bucket has it: the greatest version, which is the one that every
+        replica has or must change to, with the CREATE TABLE statement of each table. None if nothing has synced
+        yet. It asks S3, so it raises if the bucket cannot be reached.
+        """
+        versions = self._bucket.schema_versions()
+        if not versions:
+            return None
+        return GlobalSchema(versions[-1], {name: str(table["sql"]) for name, table in self._bucket.get_schema(versions[-1]).items()})
 
     def _push(self, result: SyncResult) -> None:
         """Upload the local changes that are not in the bucket yet, as one object per seq range."""
@@ -210,6 +305,7 @@ class Sync:
     def snapshot(self) -> str:
         """Upload a snapshot of the current state, which new replicas start from, and delete the snapshots but the newest two. Returns its key."""
         with self._lock:
+            self._check_schema()  # a snapshot of another schema would be what every new replica starts from
             return self._snapshot()
 
     def _snapshot(self) -> str:
@@ -235,6 +331,101 @@ class Sync:
             self._local.snapshot_uploaded(newest)  # that one serves: count again from here
         else:
             self._snapshot()
+
+    # check
+
+    def check(self, *, bucket: bool = True) -> CheckResult:
+        """
+        Scan the local database and the bucket and check that they are consistent, in both directions. It changes
+        nothing, raises nothing for what it finds, and is never run by dsqlite itself: an application calls it when
+        it wants to know, e.g. from a "check" button or after restoring a backup.
+
+        The local database: SQLite's integrity check, the change-capture triggers, and every row of the synced
+        tables against what is recorded of it. The bucket against the local database: the schema; every change
+        this replica has pushed is there, as it was written; and the history holds no change of another replica
+        that the bucket lacks. The local database against the bucket: the bucket holds no change of this replica
+        that the history lacks, and no row is older than a change of another replica that has been applied.
+        What is waiting to be pushed or pulled is counted (``unpushed``, ``unpulled``), not found wrong.
+
+        It reads the synced tables and the history whole, and every change object of the database in the bucket
+        (a request each, counted in ``usage``), so it is slow for a large database, and it keeps other syncing of
+        this Sync waiting while it runs. It may be called on any thread. With ``bucket=False`` only the local
+        database is checked, and no request is made; otherwise it raises if the bucket cannot be reached.
+        """
+        with self._lock:
+            local = self._local.check()
+            issues = list(local.issues)
+            objects = changes = unpulled = 0
+            if bucket:
+                objects, changes, unpulled = self._check_bucket(local, issues)
+        return CheckResult(tuple(issues), local.rows, objects, changes, len(local.unpushed), unpulled, bucket)
+
+    def _check_bucket(self, local: LocalCheck, issues: list[CheckIssue]) -> tuple[int, int, int]:
+        """
+        check(), for the bucket against what Local.check() read: adds what it finds to ``issues``, and returns the
+        change objects read, the changes in them, and the objects of other replicas that are not applied here yet.
+        """
+        mine = self._schema_version
+        versions = self._bucket.schema_versions()
+        # With another schema in the bucket there is nothing of this replica's version to compare with.
+        if versions and versions[-1] > mine:
+            issues.append(CheckIssue("local", f"the schema of this database in the bucket is version {versions[-1]}, and this replica has version {mine}"))
+            return 0, 0, 0
+        if versions and mine not in versions:
+            issues.append(CheckIssue("bucket", f"schema version {mine} of this replica is not in the bucket, which has version {versions[-1]}"))
+            return 0, 0, 0
+        if versions:
+            theirs = self._bucket.get_schema(mine)
+            if {name: table["columns"] for name, table in theirs.items()} != {name: table["columns"] for name, table in self._local.schema.items()}:
+                issues.append(CheckIssue("local", f"the bucket has other tables or columns for schema version {mine} than this replica"))
+                return 0, 0, 0
+        elif local.registered:
+            issues.append(CheckIssue("bucket", "the schema of this database is not in the bucket, although this replica has synced with it"))
+        replicas = self._bucket.replicas()
+        if local.registered and self.replica not in replicas:
+            issues.append(CheckIssue("bucket", "the registration of this replica is not in the bucket, so the others do not find its changes"))
+        unregistered = sorted(set(local.positions) - set(replicas))
+        if unregistered:
+            issues.append(CheckIssue("bucket", f"replicas whose changes have been applied here are not registered in the bucket: {', '.join(unregistered)}", count=len(unregistered)))
+
+        own = {(change.table, change.key, change.stamp): change for change in (*local.pushed, *local.unpushed)}
+        there: set[tuple[str, str, Stamp]] = set()  # every change in the bucket
+        unknown: list[tuple[str, str]] = []  # changes of this replica in the bucket that the history does not have
+        different: list[tuple[str, str]] = []  # and those that it has otherwise
+        behind: list[tuple[str, str]] = []  # rows that are older than a change that has been applied
+        objects = changes = unpulled = 0
+        for replica in sorted({*replicas, *local.positions, self.replica}):
+            position = local.positions.get(replica, 0)
+            for key in self._bucket.changes_after(replica, 0):
+                found = self._bucket.get_changes(key)[0]
+                objects += 1
+                changes += len(found)
+                there.update((change.table, change.key, change.stamp) for change in found)
+                if replica == self.replica:
+                    for change in found:
+                        recorded = own.get((change.table, change.key, change.stamp))
+                        if recorded is None:
+                            unknown.append((change.table, change.key))
+                        elif wire_text(recorded) != wire_text(change):
+                            different.append((change.table, change.key))
+                elif self._bucket.first_seq(key) > position:
+                    unpulled += 1
+                else:
+                    for change in found:
+                        stamp = local.stamps.get((change.table, change.key))
+                        if change.table in self._local.tables and (stamp is None or stamp < change.stamp):
+                            behind.append((change.table, change.key))
+        lost = [(change.table, change.key) for change in local.pushed if (change.table, change.key, change.stamp) not in there]
+        issues += _change_issues("bucket", "changes that this replica has pushed are not in the bucket", lost)
+        issues += _change_issues(
+            "bucket",
+            "changes of other replicas in the local history are not in the bucket (or their replica has not pushed them yet)",
+            ((table, key) for table, key, _stamp in sorted(local.remote - there)),
+        )
+        issues += _change_issues("local", "the bucket has changes of this replica that the local history does not have (a database file restored from a backup, or copied)", unknown)
+        issues += _change_issues("local", "changes of this replica are not in the local history as they are in the bucket", different)
+        issues += _change_issues("local", "rows are older than a change of another replica that has been applied", behind)
+        return objects, changes, unpulled
 
     # history
 

@@ -110,7 +110,19 @@ MIGRATIONS: list[tuple[int, str]] = [
         ALTER TABLE dsqlite_state ADD COLUMN snapshot_seen TEXT;
         """,
     ),
+    (
+        4,
+        """
+        -- The application's version of the schema of the synced tables that this state syncs under, once a Sync has
+        -- been created. A database that synced before there were versions synced under version 1.
+        ALTER TABLE dsqlite_state ADD COLUMN schema_version INTEGER;
+        UPDATE dsqlite_state SET schema_version = 1 WHERE registered = 1 OR bootstrapped = 1;
+        """,
+    ),
 ]
+
+# The time and counter of the stamp of a row that was there before dsqlite recorded its writes: less than any write's.
+FOUND = "0, 0"
 
 # Milliseconds since the Unix epoch. julianday() is used because unixepoch('subsec') needs SQLite 3.42.
 NOW_MS = "CAST((julianday('now') - 2440587.5) * 86400000.0 AS INTEGER)"
@@ -292,25 +304,76 @@ class Table:
         """
         Statements that record what the triggers could not see: rows that exist but were never recorded (as puts) and
         recorded rows that no longer exist (as deletes). Run once whenever the triggers are (re)created.
+
+        A row that was never recorded gets the least stamp there is (FOUND), not the current time: when it was
+        written is not known, and it must not win over a write that another replica has synced. So a replica that
+        joins rows it already has to a database that others have synced takes their state of those rows, and adds
+        the rows that only it has. A delete is something this replica did, and gets the current time. So does a row
+        that exists although it is recorded as deleted: this replica wrote it again, after the delete.
         """
         tbl = self.literal
         table = self.quoted
         key = self.key_expression("t")
         stamp = stamp_columns("s")
+        found = f"{FOUND}, s.replica"  # the stamp of a row that was found
+        is_found = f"c.wall_ms = 0 AND c.counter = 0 AND c.replica = s.replica AND NOT EXISTS (SELECT 1 FROM {self.shadow} AS i WHERE i.{SEQ} = c.seq)"
         set_stamp = ", ".join(f"{column} = s.{column}" for column in STAMP)
         unrecorded = f"NOT EXISTS (SELECT 1 FROM dsqlite_row AS r WHERE r.tbl = {tbl} AND r.key = {key})"
         # NOT IN reads the table once for all rows. NOT EXISTS (... WHERE key = r.key) would read it once per row,
         # since no index has the key expression.
         missing = f"r.tbl = {tbl} AND r.deleted = 0 AND r.key NOT IN (SELECT {key} FROM {table} AS t)"
+        rewritten = f"EXISTS (SELECT 1 FROM dsqlite_row AS r WHERE r.tbl = {tbl} AND r.key = {key} AND r.deleted = 1)"
+        is_rewritten = f"c.op = 'put' AND {same_stamp('c', 's')} AND NOT EXISTS (SELECT 1 FROM {self.shadow} AS i WHERE i.{SEQ} = c.seq)"
         return [
             TICK,  # one stamp for the whole baseline
             # rows that exist but were never recorded: a put, its row image, and the row's winning stamp
-            f"INSERT INTO dsqlite_change ({CHANGE_COLUMNS}) SELECT {tbl}, {key}, 'put', {stamp}, 'local' FROM {table} AS t, dsqlite_state AS s WHERE {unrecorded}",
-            f"INSERT INTO {self.shadow} ({SEQ}, {self.column_list()}) SELECT c.seq, {self.column_list('t')} FROM {table} AS t, dsqlite_state AS s JOIN dsqlite_change AS c ON c.tbl = {tbl} AND c.key = {key} AND {same_stamp('c', 's')}",
-            f"INSERT INTO dsqlite_row ({ROW_COLUMNS}) SELECT {tbl}, {key}, {stamp}, 0 FROM {table} AS t, dsqlite_state AS s WHERE {unrecorded}",
+            f"INSERT INTO dsqlite_change ({CHANGE_COLUMNS}) SELECT {tbl}, {key}, 'put', {found}, 'local' FROM {table} AS t, dsqlite_state AS s WHERE {unrecorded}",
+            f"INSERT INTO {self.shadow} ({SEQ}, {self.column_list()}) SELECT c.seq, {self.column_list('t')} FROM {table} AS t, dsqlite_state AS s JOIN dsqlite_change AS c ON c.tbl = {tbl} AND c.key = {key} AND {is_found}",
+            f"INSERT INTO dsqlite_row ({ROW_COLUMNS}) SELECT {tbl}, {key}, {found}, 0 FROM {table} AS t, dsqlite_state AS s WHERE {unrecorded}",
+            # rows that exist but are recorded as deleted: a put now, its row image, and the row's winning stamp
+            f"INSERT INTO dsqlite_change ({CHANGE_COLUMNS}) SELECT {tbl}, {key}, 'put', {stamp}, 'local' FROM {table} AS t, dsqlite_state AS s WHERE {rewritten}",
+            f"INSERT INTO {self.shadow} ({SEQ}, {self.column_list()}) SELECT c.seq, {self.column_list('t')} FROM {table} AS t, dsqlite_state AS s JOIN dsqlite_change AS c ON c.tbl = {tbl} AND c.key = {key} AND {is_rewritten}",
+            f"UPDATE dsqlite_row AS r SET deleted = 0, {set_stamp} FROM dsqlite_state AS s WHERE r.tbl = {tbl} AND r.deleted = 1 AND r.key IN (SELECT {key} FROM {table} AS t)",
             # recorded rows that no longer exist: a delete, and the tombstone
             f"INSERT INTO dsqlite_change ({CHANGE_COLUMNS}) SELECT r.tbl, r.key, 'delete', {stamp}, 'local' FROM dsqlite_row AS r, dsqlite_state AS s WHERE {missing}",
             f"UPDATE dsqlite_row AS r SET deleted = 1, {set_stamp} FROM dsqlite_state AS s WHERE {missing}",
+        ]
+
+    def check_sql(self) -> list[tuple[str, str]]:
+        """
+        What must hold between the table and what dsqlite has recorded of it: for each, what is wrong where it does
+        not, and a SELECT of the keys of the rows or writes where it does not.
+        """
+        tbl = self.literal
+        table = self.quoted
+        key = self.key_expression("t")
+        current = f"JOIN dsqlite_change AS c ON c.tbl = r.tbl AND c.key = r.key AND {same_stamp('c', 'r')}"  # the write that is the row's state
+        same = " AND ".join(f"t.{quote_identifier(c)} IS i.{quote_identifier(c)}" for c in self.columns)
+        return [
+            (
+                "rows are in the table but not recorded, so they do not sync",
+                f"SELECT {key} FROM {table} AS t WHERE NOT EXISTS (SELECT 1 FROM dsqlite_row AS r WHERE r.tbl = {tbl} AND r.key = {key} AND r.deleted = 0)",
+            ),
+            (
+                "rows are recorded but not in the table",
+                f"SELECT r.key FROM dsqlite_row AS r WHERE r.tbl = {tbl} AND r.deleted = 0 AND r.key NOT IN (SELECT {key} FROM {table} AS t)",
+            ),
+            (
+                "rows differ from their recorded state",
+                f"SELECT r.key FROM {table} AS t JOIN dsqlite_row AS r ON r.tbl = {tbl} AND r.key = {key} AND r.deleted = 0 {current} JOIN {self.shadow} AS i ON i.{SEQ} = c.seq WHERE NOT ({same})",
+            ),
+            (
+                "the recorded state of rows is not in the history",
+                f"SELECT r.key FROM dsqlite_row AS r WHERE r.tbl = {tbl} AND NOT EXISTS (SELECT 1 FROM dsqlite_change AS c WHERE c.tbl = r.tbl AND c.key = r.key AND {same_stamp('c', 'r')})",
+            ),
+            (
+                "rows are recorded as deleted and their last write is not a delete, or the reverse",
+                f"SELECT r.key FROM dsqlite_row AS r {current} WHERE r.tbl = {tbl} AND r.deleted != (c.op = 'delete')",
+            ),
+            (
+                "writes in the history have no row image",
+                f"SELECT c.key FROM dsqlite_change AS c WHERE c.tbl = {tbl} AND c.op = 'put' AND NOT EXISTS (SELECT 1 FROM {self.shadow} AS i WHERE i.{SEQ} = c.seq)",
+            ),
         ]
 
 
@@ -328,6 +391,17 @@ def read_table(tx: Transaction, name: str) -> Table:
     if SEQ in columns:
         raise TableError(f'table "{name}" has a column named "{SEQ}", which dsqlite reserves')
     return Table(name, columns, pk, _unique_indexes(tx, name))
+
+
+def table_schema(tx: Transaction, name: str) -> dict[str, object]:
+    """
+    The schema of a table as it is written to the bucket: ``columns``, each as its name, declared type, NOT NULL,
+    default and position in the primary key, which is what replicas must have in common, and ``sql``, the table's
+    CREATE TABLE statement, for a replica to make the table from.
+    """
+    info = tx.execute(f"PRAGMA table_info({quote_identifier(name)})").fetchall()  # (cid, name, type, notnull, default, position in the primary key)
+    sql = tx.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone()[0]
+    return {"columns": [[str(row[1]), str(row[2]), int(row[3]), None if row[4] is None else str(row[4]), int(row[5])] for row in info], "sql": str(sql)}
 
 
 def _unique_indexes(tx: Transaction, name: str) -> tuple[tuple[tuple[str, str], ...], ...]:
@@ -349,7 +423,7 @@ def _unique_indexes(tx: Transaction, name: str) -> tuple[tuple[tuple[str, str], 
 
 def remove_all(tx: Transaction) -> None:
     """Remove everything dsqlite keeps in the database: its triggers, its tables, and the record of its schema version."""
-    for name, _table_name, _sql in _own_triggers(tx):
+    for name, _table_name, _sql in own_triggers(tx):
         tx.execute(f"DROP TRIGGER {quote_identifier(name)}")
     tables = [str(row[0]) for row in tx.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()]
     for name in tables:
@@ -359,7 +433,7 @@ def remove_all(tx: Transaction) -> None:
         tx.execute("DELETE FROM msqlite_migrations WHERE name = 'dsqlite'")
 
 
-def _own_triggers(tx: Transaction) -> list[tuple[str, str, str]]:
+def own_triggers(tx: Transaction) -> list[tuple[str, str, str]]:
     """dsqlite's triggers in the database, as (trigger name, table name, CREATE TRIGGER statement)."""
     rows = tx.execute("SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger'").fetchall()
     return [(str(row[0]), str(row[1]), str(row[2])) for row in rows if str(row[0]).startswith(PREFIX)]
@@ -371,7 +445,7 @@ def remove_unsynced(tx: Transaction, synced: Iterable[str]) -> None:
     history; what is written to them from now on is not recorded.
     """
     synced = set(synced)
-    for name, table_name, _sql in _own_triggers(tx):
+    for name, table_name, _sql in own_triggers(tx):
         if table_name not in synced:
             tx.execute(f"DROP TRIGGER {quote_identifier(name)}")
 
@@ -389,7 +463,7 @@ def install(tx: Transaction, table: Table) -> bool:
             tx.execute(f"ALTER TABLE {table.shadow} ADD COLUMN {quote_identifier(column)}")
 
     wanted = table.triggers()
-    existing = {name: sql for name, table_name, sql in _own_triggers(tx) if table_name == table.name}
+    existing = {name: sql for name, table_name, sql in own_triggers(tx) if table_name == table.name}
     if existing == wanted:
         return False
     for name in existing:  # also those that are not wanted any more, e.g. after the table's last unique index was dropped

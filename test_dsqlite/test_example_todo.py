@@ -23,7 +23,7 @@ import pytest
 from awsimple import S3Access, S3BucketAlreadyExistsNotOwnedByYou
 from botocore.exceptions import ClientError
 
-from dsqlite import Stored, Sync, SyncEvent, SyncResult, SyncStatus, Trigger, Usage
+from dsqlite import SchemaMismatchError, Stored, Sync, SyncEvent, SyncResult, SyncStatus, Trigger, Usage
 
 from .helpers import client_error, make_database, offline_error, wait_for
 
@@ -50,6 +50,7 @@ from example.todo.dialogs import HistoryDialog, ItemDialog, PreferencesDialog  #
 from example.todo.instance import INSTANCE_NAME, SingleInstance  # noqa: E402
 from example.todo.logs import log_uncaught_exception  # noqa: E402
 from example.todo.preferences import TodoPreferences, default_database_file, load_preferences  # noqa: E402
+from example.todo.session import Session  # noqa: E402
 from example.todo.status import status_text  # noqa: E402
 from example.todo.store import TodoStore  # noqa: E402
 from example.todo.sync_log import Entry, SyncLog  # noqa: E402
@@ -364,19 +365,19 @@ def test_window_shows_the_usage_of_every_session(window: TodoWindow, preferences
     monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text: QMessageBox.StandardButton.Yes)
     window.refresh()  # creates the bucket and starts a new session
     window._store.add("milk", "", "")
-    wait_for(lambda: window.usage().uploads == 2)  # this replica's registration and the item
+    wait_for(lambda: window.usage().uploads == 3)  # the schema, this replica's registration and the item
     usage = window.usage()
     assert usage.tier1_requests > before.tier1_requests  # the closed session's requests are still counted
     assert usage.uploaded_bytes > 0
     window.refresh()
     cells = window._usage_tab.cells()
     assert [row[0] for row in cells] == ["Uploads", "Downloads", "Bucket listings", "Upload checks", "Total", "Storage, per month"]
-    assert cells[0][1:3] == ["2", humanize.naturalsize(usage.uploaded_bytes)]
+    assert cells[0][1:3] == ["3", humanize.naturalsize(usage.uploaded_bytes)]
     assert cells[4][3].startswith("$")
     # The bucket holds what was uploaded: the storage is measured in the background after the uploads.
-    wait_for(lambda: window._session.storage.stored == Stored(objects=2, size=usage.uploaded_bytes))
+    wait_for(lambda: window._session.storage.stored == Stored(objects=3, size=usage.uploaded_bytes))
     window.refresh()
-    assert window._usage_tab.cells()[5][1:3] == ["2", humanize.naturalsize(usage.uploaded_bytes)]
+    assert window._usage_tab.cells()[5][1:3] == ["3", humanize.naturalsize(usage.uploaded_bytes)]
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
@@ -554,7 +555,7 @@ def test_the_buttons_that_act_on_the_selected_item_are_enabled_only_when_one_is_
 
     window.refresh()
     # Sync is disabled as well: the syncing of the window fixture has stopped, so there is nothing to ask of it.
-    nothing_selected = {"Add": True, "Edit": False, "Finish / reopen": False, "Delete": False, "History": False, "Sync": False, "Preferences": True}
+    nothing_selected = {"Add": True, "Edit": False, "Finish / reopen": False, "Delete": False, "History": False, "Sync": False, "DB check": True, "Clear": True, "Preferences": True}
     assert enabled() == nothing_selected  # an empty list
     window._store.add("milk", "", "")
     window.refresh()
@@ -901,7 +902,7 @@ def test_the_sync_log_keeps_only_the_syncs_that_moved_data_newest_first(tmp_path
     sync_log.record(SyncEvent(104.0, "manual", SyncResult(superseded=1)))
     assert sync_log.entries() == [Entry(104.0, "manual", 0, 0, 1), Entry(103.0, "notification", 0, 1, 3), Entry(102.0, "local", 2, 0, 0)]
     assert SyncLog(sync_log._db).entries() == sync_log.entries()  # it is in the database: the next run has it
-    assert Entry(103.0, "notification", 0, 1, 3).cells() == (day_and_time(103.0), "a change on another computer", "0", "1", "3")
+    assert Entry(103.0, "notification", 0, 1, 3).cells() == (day_and_time(103.0), "a change on another computer", "0", "1", "3", "")
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
@@ -927,7 +928,7 @@ def test_the_sync_log_tab_lists_the_syncs_that_sent_or_received_changes(window: 
     monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text: QMessageBox.StandardButton.Yes)
     window._failure_shown = False
     window.refresh()  # creates the bucket and starts a new session, whose first sync sends the item
-    wait_for(lambda: logged() == [["at startup", "1", "0", "0"]])
+    wait_for(lambda: logged() == [["at startup", "1", "0", "0", ""]])
     assert log_tab.cells()[0][0].startswith("today ")
     assert log_tab._table.item(0, 0).toolTip() == exact(window._session.log.entries()[0].synced)
 
@@ -937,7 +938,7 @@ def test_the_sync_log_tab_lists_the_syncs_that_sent_or_received_changes(window: 
     Sync(other._db, preferences.bucket, preferences.list_name, ["todo"], poll_s=60).sync()
     window.sync_now()
     wait_for(lambda: len(logged()) == 2)
-    assert logged() == [["manual sync", "0", "2", "0"], ["at startup", "1", "0", "0"]]  # newest first
+    assert logged() == [["manual sync", "0", "2", "0", ""], ["at startup", "1", "0", "0", ""]]  # newest first
     window.sync_now()  # a sync that finds no change
     wait_for(lambda: window._sync.status.last_synced is not None and window._sync.status.last_synced > window._session.log.entries()[0].synced)
     assert len(logged()) == 2  # is not listed
@@ -951,7 +952,7 @@ def test_the_widths_of_the_sync_log_columns_are_kept(window: TodoWindow, prefere
     assert preferences.log_columns == ""
     table.setColumnWidth(1, 201)
     window.save_layout()
-    assert preferences.log_columns.startswith("6:")
+    assert preferences.log_columns.startswith("7:")
     table.setColumnWidth(1, 50)
     window._restore_layout()
     assert table.columnWidth(1) == 201
@@ -1034,3 +1035,130 @@ def test_a_database_file_that_is_given_another_list_starts_over_and_keeps_its_it
     assert [item.title for item in window._items] == ["milk"]  # the items are still there
     wait_for(lambda: len(S3Access(preferences.bucket).keys("another/changes/")) == 1)  # and are sent to the new list
     assert window._sync.failure is None
+    dialog = HistoryDialog(window, window._sync, window._items[0].id, preferences)
+    assert dialog._table.item(0, 0).text() == "before syncing"  # when it was written is not known any more
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_db_check_checks_the_database_and_the_bucket_in_the_background_and_shows_what_it_found(window: TodoWindow, preferences: TodoPreferences, monkeypatch: pytest.MonkeyPatch) -> None:
+    shown: list[tuple[str, str]] = []
+    monkeypatch.setattr(QMessageBox, "information", lambda parent, title, text: shown.append(("information", text)))
+    monkeypatch.setattr(QMessageBox, "warning", lambda parent, title, text: shown.append(("warning", text)))
+
+    def check() -> tuple[str, str]:
+        """As the user pressing DB check: what is shown once the check is done."""
+        window.check_database()
+        assert not window._check_button.isEnabled()  # one check at a time
+        window.check_database()
+        assert window._check is not None
+        window._check.join()
+        window.refresh()
+        assert window._check is None and window._check_button.isEnabled()
+        return shown[-1]
+
+    window._store.add("milk", "", "")
+    kind, text = check()  # the bucket of the window fixture does not exist: the database is checked alone
+    assert kind == "information" and text.startswith("No inconsistencies were found.")
+    assert "Checked 1 items on this computer. The bucket was not checked: BucketNotFoundError" in text
+    assert "Not synced yet: 1 changes of this computer to send" in text
+
+    s3 = S3Access(preferences.bucket)
+    s3.create_bucket()
+    window._restart_session()
+    wait_for(lambda: len(s3.keys(f"{preferences.list_name}/changes/")) == 1)
+    wait_for(lambda: not window._sync.status.unpushed)
+    assert check() == ("information", "No inconsistencies were found.\n\nChecked 1 items on this computer against 1 changes in 1 objects of the bucket.")
+
+    s3.delete_object(s3.keys(f"{preferences.list_name}/changes/")[0])  # the bucket loses what this computer sent
+    kind, text = check()
+    assert kind == "warning" and text.startswith("1 inconsistencies were found:\n• bucket: changes that this replica has pushed are not in the bucket")
+    assert len(shown) == 3
+    window.refresh()
+    assert len(shown) == 3  # shown once
+    # Each check is in the log tab with what it found, newest first.
+    checks = [row[1:] for row in window._log_tab.cells() if row[1] == "DB check"]
+    assert [row[1:4] for row in checks] == [["", "", ""]] * 3
+    assert checks[0][4].startswith("1 inconsistencies were found: bucket: changes that this replica has pushed are not in the bucket")
+    assert checks[1][4] == "No inconsistencies were found"
+    assert checks[2][4].startswith("No inconsistencies were found (the bucket was not checked: BucketNotFoundError")
+    assert window._log_tab._table.item(0, 5).toolTip() == checks[0][4]
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_clear_deletes_the_entire_list_on_every_computer_and_in_the_bucket(window: TodoWindow, preferences: TodoPreferences, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shown: list[str] = []
+    monkeypatch.setattr(QMessageBox, "information", lambda parent, title, text: shown.append(text))
+    monkeypatch.setattr(QMessageBox, "warning", lambda parent, title, text: shown.append(text))
+    answers = [QMessageBox.StandardButton.Yes]
+    monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text: answers[0] if "Delete the entire list?" in text else QMessageBox.StandardButton.No)
+    window._store.add("milk", "", "")
+    window.clear()  # the bucket of the window fixture does not exist
+    assert len(shown) == 1 and shown[0].startswith("The list was not cleared.") and len(window._store.items()) == 1
+
+    s3 = S3Access(preferences.bucket)
+    s3.create_bucket()
+    window._restart_session()
+    window._store.add("eggs", "", "")
+    name = preferences.list_name
+    there = load_preferences(tmp_path / "another computer")  # the same list, in another database file
+    there.bucket, there.list_name, there.database_file = preferences.bucket, name, str(tmp_path / "another.sqlite")
+    other = Session(there)
+    try:
+        wait_for(lambda: len(other.store.items()) == 2)
+        answers[0] = QMessageBox.StandardButton.No
+        window.clear()
+        assert len(window._store.items()) == 2  # the user was not sure
+        answers[0] = QMessageBox.StandardButton.Yes
+        usage = window.usage()
+        window.clear()
+        assert window._items == [] and window._session.version == 2
+        # Everything that was synced of the list is gone from the bucket, and the list is version 2 there.
+        assert s3.keys(f"{name}/") == [f"{name}/schemas/0000000002.json.gz"]
+        assert window._sync.failure is None
+        assert window.usage().tier1_requests > usage.tier1_requests  # the requests of the Sync that was replaced are still counted
+
+        # The other computer learns of it at its next sync, and clears its list too.
+        other.sync.wake()
+        wait_for(lambda: other.sync.failure is not None)
+        assert isinstance(other.sync.failure, SchemaMismatchError)
+        assert other.follow() is True
+        assert other.store.items() == [] and other.version == 2
+        other.store.add("bread", "", "")  # and the list is in use again
+        wait_for(lambda: [item.title for item in window._store.items()] == ["bread"])
+        assert other.follow() is False  # nothing to follow
+
+        # And the other way round: the window is told that its list was cleared elsewhere.
+        other.clear()
+        window.sync_now()
+        wait_for(lambda: window._sync.failure is not None)
+        window.refresh()
+        assert shown[-1].startswith("The list was cleared on another computer")
+        assert window._items == [] and window._session.version == 3
+        assert window._sync.failure is None
+        window._store.add("tea", "", "")
+        wait_for(lambda: [item.title for item in other.store.items()] == ["tea"])
+        # The log tab has each clearing with how it went, newest first: the log is the computer's own, and is not cleared.
+        window.refresh()
+        cleared = [(row[1], row[5]) for row in window._log_tab.cells() if row[5]]
+        assert cleared[0] == ("the list was cleared on another computer", "Every item was deleted on this computer too")
+        assert cleared[1] == ("the list was cleared here", "Every item was deleted, on this computer and in the bucket")
+        assert cleared[2][0] == "the list was cleared here" and cleared[2][1].startswith("The list was not cleared: BucketNotFoundError")
+        assert len(cleared) == 3
+    finally:
+        other.close()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_sync_log_of_an_earlier_version_of_the_application_gets_its_result_column(tmp_path: Path) -> None:
+    db = make_database(
+        tmp_path,
+        "CREATE TABLE sync_log (id INTEGER PRIMARY KEY AUTOINCREMENT, synced REAL NOT NULL, reason TEXT NOT NULL, sent INTEGER NOT NULL, received INTEGER NOT NULL, outdated INTEGER NOT NULL)",
+    )
+    with db.write() as tx:
+        tx.execute("INSERT INTO sync_log (synced, reason, sent, received, outdated) VALUES (100.0, 'local', 1, 0, 0)")
+    sync_log = SyncLog(db)
+    sync_log.note("check", "No inconsistencies were found")
+    newest, oldest = sync_log.entries()
+    assert oldest == Entry(100.0, "local", 1, 0, 0)
+    assert (newest.reason, newest.note) == ("check", "No inconsistencies were found")
+    assert newest.cells()[1:] == ("DB check", "", "", "", "No inconsistencies were found")

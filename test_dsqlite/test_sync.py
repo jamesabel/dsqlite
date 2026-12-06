@@ -11,7 +11,22 @@ import pytest
 from awsimple import Pub, S3Access
 from botocore.exceptions import ClientError, EndpointConnectionError
 
-from dsqlite import BucketNotFoundError, ReplicaIdConflictError, SchemaMismatchError, Stored, Sync, SyncEvent, SyncResult, SyncStatus, TargetChangedError, Usage, start_over
+from dsqlite import (
+    BucketNotFoundError,
+    Change,
+    CheckResult,
+    GlobalSchema,
+    ReplicaIdConflictError,
+    SchemaMismatchError,
+    Stamp,
+    Stored,
+    Sync,
+    SyncEvent,
+    SyncResult,
+    SyncStatus,
+    Usage,
+    start_over,
+)
 from dsqlite._bucket import Bucket, load
 
 from .helpers import FAST, client_error, execute, make_database, offline_error, rows, trigger_tables, wait_for
@@ -168,30 +183,83 @@ def test_local_reads_and_writes_work_offline_g1(tmp_path: Path, bucket: str, mon
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
-def test_a_change_of_another_schema_is_an_error_and_a_schema_change_starts_over_under_a_new_name(tmp_path: Path, bucket: str) -> None:
-    a, b = Replica(tmp_path, bucket, "a"), Replica(tmp_path, bucket, "b")
+def test_the_bucket_has_the_one_schema_and_a_schema_change_is_a_new_version_that_every_replica_starts_over_with(tmp_path: Path, bucket: str) -> None:
+    a, b, c = (Replica(tmp_path, bucket, name) for name in "abc")
+    assert a.sync.global_schema() is None  # nothing has synced yet
     a.execute("INSERT INTO files VALUES ('x', 1, NULL)")
-    a.sync.sync()
+    a.sync.sync()  # the first replica writes the schema
     b.sync.sync()
-    # a changes its schema and carries on as if nothing had happened: b is told, and nothing is applied.
+    c.sync.sync()
+    assert a.sync.global_schema() == GlobalSchema(1, {"files": SCHEMA})
+    # a changes its tables and carries on as if nothing had happened: it is a itself that is told, before it pushes.
     a.execute("ALTER TABLE files ADD COLUMN owner TEXT", "INSERT INTO files VALUES ('y', 2, NULL, 'me')")
-    a.new_sync().sync()
-    with pytest.raises(SchemaMismatchError, match="start over"):
+    with pytest.raises(SchemaMismatchError, match="other tables or columns for schema version 1"):
+        a.new_sync().sync()
+    assert len(keys(bucket, "changes")) == 1
+    assert b.sync.sync() == SyncResult()  # the others are not affected
+    # Nor may it call it version 2 without starting over.
+    with pytest.raises(SchemaMismatchError, match="has synced under schema version 1, not 2"):
+        a.new_sync(schema_version=2)
+    # What a schema change takes: change the tables, start over, and sync as the next version.
+    start_over(a.db)
+    a2 = a.new_sync(schema_version=2)
+    with pytest.raises(SchemaMismatchError, match="change_schema"):
+        a2.sync()  # a sync never makes a schema change, whatever the version says
+    assert keys(bucket, "schemas") == ["db/schemas/0000000001.json.gz"] and len(keys(bucket, "changes")) == 1
+    a2.change_schema()
+    a2.change_schema()  # again does nothing more
+    assert a2.sync().pushed == 2  # the rows as they are now
+    # A schema change is the nuclear option: everything that was synced under version 1 is deleted, its schema too.
+    assert keys(bucket, "schemas") == ["db/schemas/0000000002.json.gz"]
+    assert keys(bucket, "replicas") == keys(bucket, "changes") == keys(bucket, "snapshots") == []
+    assert len(S3Access(bucket).keys("db/v2/changes/")) == 1  # version 2 syncs under its own keys
+    assert b.sync.global_schema() == GlobalSchema(2, {"files": "CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER, note TEXT, owner TEXT)"})
+    # The others learn of it at their next sync, and stop.
+    with pytest.raises(SchemaMismatchError, match="is now version 2, and this replica has version 1"):
         b.sync.sync()
-    assert b.rows() == [("x", 1, None)]
-    # What a schema change takes: each replica starts over, under a name that nothing has synced under.
     b.execute("ALTER TABLE files ADD COLUMN owner TEXT")
-    synced = []
-    for replica in (a, b):
-        with pytest.raises(TargetChangedError, match="start over"):
-            Sync(replica.db, bucket, "db2", ["files"], poll_s=60.0)  # not without starting over
-        start_over(replica.db)
-        synced.append(Sync(replica.db, bucket, "db2", ["files"], poll_s=60.0))
-    assert synced[0].replica != a.sync.replica  # a new replica
-    for sync in (*synced, *synced):
+    start_over(b.db)
+    b2 = b.new_sync(schema_version=2)
+    b2.change_schema()  # as every computer's migration calls it: the change has been made, so nothing happens
+    assert keys(bucket, "schemas") == ["db/schemas/0000000002.json.gz"] and len(S3Access(bucket).keys("db/v2/changes/")) == 1
+    for sync in (b2, a2, b2):
         sync.sync()
     assert a.rows() == b.rows() == [("x", 1, None, None), ("y", 2, None, "me")]
-    assert synced[0].history("files", "y")[0].row == {"path": "y", "size": 2, "note": None, "owner": "me"}  # the history starts again
+    # A replica whose tables are not those of version 2 can not be version 2.
+    start_over(c.db)
+    c2 = c.new_sync(schema_version=2)
+    with pytest.raises(SchemaMismatchError, match="other tables or columns for schema version 2"):
+        c2.sync()
+    with pytest.raises(SchemaMismatchError, match="other tables or columns for schema version 2"):
+        c2.change_schema()  # nor does this make its tables version 2
+    assert c.rows() == [("x", 1, None)]
+    assert len(S3Access(bucket).keys("db/v2/changes/")) == 2  # nothing was deleted
+    # A version that skips some is as good as the next: a peer that was away for several changes arrives at the newest.
+    start_over(c.db)
+    c.execute("ALTER TABLE files ADD COLUMN owner TEXT", "ALTER TABLE files ADD COLUMN colour TEXT")
+    c5 = c.new_sync(schema_version=5)
+    c5.change_schema()
+    assert keys(bucket, "schemas") == ["db/schemas/0000000005.json.gz"] and S3Access(bucket).keys("db/v2/") == []
+    with pytest.raises(SchemaMismatchError, match="is now version 5, and this replica has version 2"):
+        a2.change_schema()  # an earlier version can not be brought back
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_replicas_that_change_the_schema_at_the_same_time_agree_or_one_is_refused(tmp_path: Path, bucket: str) -> None:
+    wider = "CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER, note TEXT, owner TEXT)"
+    a, b = Replica(tmp_path, bucket, "a", wider, schema_version=2), Replica(tmp_path, bucket, "b", wider, schema_version=2)
+    other = Replica(tmp_path, bucket, "c", "CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER, note TEXT, colour TEXT)", schema_version=2)
+    a.execute("INSERT INTO files VALUES ('x', 1, NULL, 'me')")
+    # Both find no version 2 in the bucket and both write it: the bucket keeps the first, and the second compares with it.
+    b.sync._bucket.put_schema(b.sync.replica, 2, b.sync._local.schema)
+    a.sync.sync()
+    b.sync.sync()
+    assert b.rows() == [("x", 1, None, "me")]
+    assert len(keys(bucket, "schemas")) == 1
+    with pytest.raises(SchemaMismatchError, match="other tables or columns"):
+        other.sync.sync()  # the one whose version 2 is another schema
+    with pytest.raises(ValueError, match="schema_version"):
+        Sync(a.db, bucket, "db", ["files"], poll_s=60.0, schema_version=0)
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
@@ -478,18 +546,18 @@ def test_usage_counts_the_requests_and_bytes_of_a_sync(tmp_path: Path, bucket: s
     a.execute("INSERT INTO files VALUES ('x', 1, 'from a')")
     a.sync.sync()
     pushed = a.sync.usage
-    assert pushed.uploads == 2  # the replica's registration and its one change object
-    assert pushed.downloads == 0
-    assert pushed.uploaded_bytes == sum(len(S3Access(bucket).read_bytes(key)) for key in keys(bucket, "replicas") + keys(bucket, "changes"))
+    assert pushed.uploads == 3  # the schema, the replica's registration and its one change object
+    assert pushed.downloads == 1  # the schema, to compare with
+    assert pushed.uploaded_bytes == sum(len(S3Access(bucket).read_bytes(key)) for key in keys(bucket, "schemas") + keys(bucket, "replicas") + keys(bucket, "changes"))
     assert pushed.tier1_requests > pushed.uploads  # the bucket listings of the pull as well
     assert pushed.tier2_requests >= pushed.uploads  # each write is checked
     b.sync.sync()
     pulled = b.sync.usage
-    assert (pulled.uploads, pulled.uploaded_bytes, pulled.downloads) == (0, 0, 1)
-    assert pulled.downloaded_bytes == len(S3Access(bucket).read_bytes(keys(bucket, "changes")[0]))
+    assert (pulled.uploads, pulled.uploaded_bytes, pulled.downloads) == (0, 0, 2)  # the schema and the change object
+    assert pulled.downloaded_bytes == sum(len(S3Access(bucket).read_bytes(key)) for key in keys(bucket, "schemas") + keys(bucket, "changes"))
     assert a.sync.usage == pushed  # each Sync counts its own
     both = pushed + pulled
-    assert (both.uploads, both.downloads, both.tier1_requests) == (2, 1, pushed.tier1_requests + pulled.tier1_requests)
+    assert (both.uploads, both.downloads, both.tier1_requests) == (3, 3, pushed.tier1_requests + pulled.tier1_requests)
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
@@ -502,11 +570,11 @@ def test_stored_is_the_number_and_size_of_the_objects_of_the_database_from_every
     b.sync.sync()
     a.sync.snapshot()
     S3Access(bucket).write_bytes(b"not of this database", "another/changes/x")
-    names = [key for kind in ("replicas", "changes", "snapshots") for key in keys(bucket, kind)]
-    assert len(names) == 5  # two registrations, two change objects and a snapshot
+    names = [key for kind in ("schemas", "replicas", "changes", "snapshots") for key in keys(bucket, kind)]
+    assert len(names) == 6  # the schema, two registrations, two change objects and a snapshot
     listings = a.sync.usage.tier1_requests
     stored = a.sync.stored()
-    assert stored == b.sync.stored() == Stored(objects=5, size=sum(len(S3Access(bucket).read_bytes(key)) for key in names))
+    assert stored == b.sync.stored() == Stored(objects=6, size=sum(len(S3Access(bucket).read_bytes(key)) for key in names))
     assert a.sync.usage.tier1_requests == listings + 1  # asking is a request, and is counted
 
 
@@ -515,7 +583,7 @@ def test_usage_includes_the_background_thread(tmp_path: Path, bucket: str) -> No
     a = Replica(tmp_path, bucket, "a", notifications=False, **FAST)
     with a.sync:
         a.execute("INSERT INTO files VALUES ('x', 1, NULL)")
-        wait_for(lambda: a.sync.usage.uploads == 2)
+        wait_for(lambda: a.sync.usage.uploads == 3)  # the schema, the registration and the change object
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
@@ -811,3 +879,268 @@ def test_credentials_that_may_not_delete_leave_the_old_snapshots_with_a_warning(
     refusals[0] = client_error("InternalError", 500, "DeleteObject")  # any other refusal is not swallowed
     with pytest.raises(ClientError, match="InternalError"):
         a.sync.snapshot()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_rows_that_were_there_before_syncing_do_not_win_over_synced_writes(tmp_path: Path, bucket: str) -> None:
+    a, late = Replica(tmp_path, bucket, "a"), Replica(tmp_path, bucket, "late")
+    for replica in (a, late):  # both have the same rows, e.g. after a schema change, and start over
+        start_over(replica.db)
+        replica.execute("INSERT INTO files VALUES ('edited', 1, 'old')", "INSERT INTO files VALUES ('deleted', 1, 'old')", "INSERT INTO files VALUES ('same', 1, 'old')")
+    late.execute("INSERT INTO files VALUES ('only late has', 5, NULL)")
+    first = a.new_sync()
+    first.sync()
+    a.execute("UPDATE files SET note = 'new' WHERE path = 'edited'", "DELETE FROM files WHERE path = 'deleted'")
+    first.sync()
+    time.sleep(0.01)
+    second = late.new_sync()  # starts later: its rows are not thereby newer than what a has synced
+    for sync in (second, first, second):
+        sync.sync()
+    assert a.rows() == late.rows() == [("edited", 1, "new"), ("only late has", 5, None), ("same", 1, "old")]
+    found = second.history("files", "same")[0]
+    assert (found.stamp.wall_ms, found.stamp.counter, found.row) == (0, 0, {"path": "same", "size": 1, "note": "old"})
+    late.execute("UPDATE files SET note = 'newer' WHERE path = 'same'")  # a write after that is a write like any other
+    for sync in (second, first):
+        sync.sync()
+    assert ("same", 1, "newer") in a.rows()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_new_schema_version_deletes_what_was_synced_before_schemas_were_written_and_finishes_a_deletion(
+    tmp_path: Path, bucket: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    a, b = Replica(tmp_path, bucket, "a"), Replica(tmp_path, bucket, "b")
+    a.execute("INSERT INTO files VALUES ('x', 1, NULL)")
+    a.sync.sync()
+    a.sync.snapshot()
+    S3Access(bucket).delete_object("db/schemas/0000000001.json.gz")  # as a bucket that an earlier dsqlite synced with
+    S3Access(bucket).write_bytes(b"not of this database", "another/changes/x")
+    real_delete = S3Access.delete_object
+
+    def refuse(self: S3Access, s3_key: str) -> None:
+        raise client_error("AccessDenied", 403, "DeleteObject")
+
+    monkeypatch.setattr(S3Access, "delete_object", refuse)
+    start_over(a.db)
+    a2 = a.new_sync(schema_version=2)
+    with pytest.raises(SchemaMismatchError, match="change_schema"):
+        a2.sync()  # what was synced before schemas were written is version 1: replacing it is a schema change
+    a2.change_schema()  # these credentials may not delete: a warning, and the change is made
+    assert "s3:DeleteObject" in caplog.text and "schema version 1" in caplog.text
+    assert len(keys(bucket, "changes")) == 1 and len(keys(bucket, "snapshots")) == 1
+    assert a2.sync().pushed == 1
+    monkeypatch.setattr(S3Access, "delete_object", real_delete)
+    a2.change_schema()  # called again, it deletes what it could not
+    assert keys(bucket, "replicas") == keys(bucket, "changes") == keys(bucket, "snapshots") == []
+    # A deletion that did not finish leaves the version's schema, and what was not deleted yet.
+    S3Access(bucket).write_bytes(S3Access(bucket).read_bytes("db/schemas/0000000002.json.gz"), "db/schemas/0000000001.json.gz")
+    S3Access(bucket).write_bytes(b"left over", "db/changes/gone/00000000000000000001.json.gz")
+    start_over(b.db)
+    b.new_sync(schema_version=2).sync()  # the next replica of the new version finishes it
+    assert keys(bucket, "replicas") == keys(bucket, "changes") == keys(bucket, "snapshots") == []
+    assert keys(bucket, "schemas") == ["db/schemas/0000000002.json.gz"]
+    assert S3Access(bucket).keys("another/") == ["another/changes/x"]  # nothing of another database
+    assert b.rows() == [("x", 1, None)]
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_snapshot_is_not_uploaded_by_a_replica_of_another_schema(tmp_path: Path, bucket: str) -> None:
+    a = Replica(tmp_path, bucket, "a")
+    a.sync.sync()
+    other = Replica(tmp_path, bucket, "other", "CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER, note TEXT, owner TEXT)")
+    with pytest.raises(SchemaMismatchError):
+        other.sync.snapshot()
+    assert keys(bucket, "snapshots") == []
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_running_background_thread_learns_of_a_schema_change_and_ends(tmp_path: Path, bucket: str, thread_failure_expected: None) -> None:
+    a = Replica(tmp_path, bucket, "a")
+    b = Replica(tmp_path, bucket, "b", notifications=False, **FAST)
+    a.execute("INSERT INTO files VALUES ('x', 1, NULL)")
+    a.sync.sync()
+    b.sync.start()
+    wait_for(lambda: b.rows() == [("x", 1, None)])
+    assert b.sync.failure is None
+    a.execute("ALTER TABLE files ADD COLUMN owner TEXT")
+    start_over(a.db)
+    a.new_sync(schema_version=2).change_schema()
+    wait_for(lambda: b.sync.failure is not None)
+    assert isinstance(b.sync.failure, SchemaMismatchError) and "is now version 2" in str(b.sync.failure)
+    b.sync.stop()
+    assert b.rows() == [("x", 1, None)]  # its tables are as they were
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_an_object_deleted_by_a_schema_change_during_a_sync_is_a_schema_mismatch(tmp_path: Path, bucket: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    a, b = Replica(tmp_path, bucket, "a"), Replica(tmp_path, bucket, "b")
+    a.execute("INSERT INTO files VALUES ('x', 1, NULL)")
+    a.sync.sync()
+    real_read = S3Access.read_bytes
+    changed: list[str] = []
+
+    def read_after_the_change(self: S3Access, s3_key: str) -> bytes:
+        if "/changes/" in s3_key and not changed:  # b has listed a's change object: now a changes the schema
+            changed.append(s3_key)
+            a.execute("ALTER TABLE files ADD COLUMN owner TEXT")
+            start_over(a.db)
+            a.new_sync(schema_version=2).change_schema()
+        return real_read(self, s3_key)
+
+    monkeypatch.setattr(S3Access, "read_bytes", read_after_the_change)
+    with pytest.raises(SchemaMismatchError, match="is now version 2, and this replica has version 1"):
+        b.sync.sync()
+    assert changed and b.rows() == []
+    # An object that is missing for another reason is still S3's error.
+    a2 = a.new_sync(schema_version=2)
+    a.execute("INSERT INTO files VALUES ('y', 2, NULL, 'me')")
+    a2.sync()
+    c = Replica(tmp_path, bucket, "c", "CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER, note TEXT, owner TEXT)", schema_version=2)
+
+    def read_what_is_gone(self: S3Access, s3_key: str) -> bytes:
+        if "/changes/" in s3_key:
+            S3Access(bucket).delete_object(s3_key)
+        return real_read(self, s3_key)
+
+    monkeypatch.setattr(S3Access, "read_bytes", read_what_is_gone)
+    with pytest.raises(ClientError, match="NoSuchKey"):
+        c.sync.sync()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_deleted_row_written_again_while_the_triggers_were_away_is_recorded_and_syncs(tmp_path: Path, bucket: str) -> None:
+    a, b = Replica(tmp_path, bucket, "a"), Replica(tmp_path, bucket, "b")
+    a.execute("INSERT INTO files VALUES ('x', 1, 'first')", "INSERT INTO files VALUES ('kept', 1, NULL)")
+    a.sync.sync()
+    b.sync.sync()
+    a.execute("DELETE FROM files WHERE path = 'x'")
+    a.sync.sync()
+    b.sync.sync()
+    assert b.rows() == [("kept", 1, None)]
+    b.execute(*(f'DROP TRIGGER "{name}"' for name in trigger_tables(b.db)))  # as while the table is not synced
+    b.execute("INSERT INTO files VALUES ('x', 2, 'again')")
+    again = b.new_sync()  # puts the triggers back, and records what they did not see
+    written = again.history("files", "x")[-1]
+    assert (written.op, written.row, written.origin) == ("put", {"path": "x", "size": 2, "note": "again"}, "local")
+    assert written.stamp > again.history("files", "x")[-2].stamp  # after the delete
+    assert again.sync().pushed == 1  # that row alone: nothing else is recorded again
+    a.sync.sync()
+    assert a.rows() == b.rows() == [("kept", 1, None), ("x", 2, "again")]
+    assert b.new_sync().sync() == SyncResult()  # and it is recorded once
+
+
+def found(result: CheckResult) -> list[tuple[str, str, int]]:
+    """Where, the start of what, and how many, of each issue of a check."""
+    return [(issue.where, issue.message.split(":")[0].split(" (")[0], issue.count) for issue in result.issues]
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_check_finds_a_synced_database_and_its_bucket_consistent(tmp_path: Path, bucket: str) -> None:
+    a, b, c = (Replica(tmp_path, bucket, name) for name in "abc")
+    assert a.sync.check() == CheckResult()  # nothing anywhere yet
+    a.execute("INSERT INTO files VALUES ('x', 1.5, x'00ff')", "INSERT INTO files VALUES ('y', 2, NULL)")
+    assert a.sync.check() == CheckResult(rows=2, unpushed=2)  # waiting to be pushed is not an inconsistency
+    a.sync.sync()
+    assert b.sync.check() == CheckResult(objects=1, changes=2, unpulled=1)  # nor is waiting to be pulled
+    b.sync.sync()
+    b.execute("UPDATE files SET size = 3 WHERE path = 'y'", "DELETE FROM files WHERE path = 'x'")
+    for replica in (b, a):
+        replica.sync.sync()
+    a.sync.snapshot()
+    c.execute("INSERT INTO files VALUES ('z', 9, 'was here')")
+    for replica in (c, a, b):  # c starts from the snapshot, with a row of its own
+        replica.sync.sync()
+    assert a.rows() == b.rows() == c.rows() == [("y", 3, None), ("z", 9, "was here")]
+    for replica in (a, b, c):
+        assert replica.sync.check() == CheckResult(rows=2, objects=3, changes=5)
+    before = a.sync.usage
+    assert a.sync.check(bucket=False) == CheckResult(rows=2, bucket=False)
+    assert a.sync.usage == before  # the local check makes no request
+    assert a.sync.check().ok and a.sync.usage.downloads == before.downloads + 4  # the schema and the three objects
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_check_finds_what_is_wrong_in_the_local_database(tmp_path: Path, bucket: str) -> None:
+    a = Replica(tmp_path, bucket, "a")
+    a.execute(*(f"INSERT INTO files VALUES ('{path}', 1, NULL)" for path in ("changed", "gone", "kept", "forgotten", "no image")))
+    a.sync.sync()
+    assert a.sync.check().ok
+    a.execute(*(f'DROP TRIGGER "{name}"' for name in trigger_tables(a.db)))  # what follows is not recorded
+    a.execute(
+        "INSERT INTO files VALUES ('new', 1, NULL)",
+        "UPDATE files SET size = 2 WHERE path = 'changed'",
+        "DELETE FROM files WHERE path = 'gone'",
+        "DELETE FROM dsqlite_change WHERE key = (SELECT key FROM dsqlite_row LIMIT 1 OFFSET 1)",
+        'DELETE FROM "dsqlite_image_files" WHERE dsqlite_seq = (SELECT MAX(seq) FROM dsqlite_change)',
+    )
+    result = a.sync.check(bucket=False)
+    assert not result.ok and result.rows == 5
+    assert found(result) == [
+        ("local", 'the change-capture triggers of table "files" are not there or not as they should be', 1),
+        ("local", "rows are in the table but not recorded, so they do not sync", 1),
+        ("local", "rows are recorded but not in the table", 1),
+        ("local", "rows differ from their recorded state", 1),
+        ("local", "the recorded state of rows is not in the history", 1),
+        ("local", "writes in the history have no row image", 1),
+    ]
+    assert [issue.rows for issue in result.issues[1:4]] == [(("new",),), (("gone",),), (("changed",),)]
+    assert str(result.issues[1]) == """local: rows are in the table but not recorded, so they do not sync (table "files", 1, e.g. 'new')"""
+    a.execute("UPDATE dsqlite_row SET deleted = 1 WHERE key = (SELECT key FROM dsqlite_row ORDER BY key LIMIT 1 OFFSET 3)")
+    assert ("local", "rows are recorded as deleted and their last write is not a delete, or the reverse", 1) in found(a.sync.check(bucket=False))
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_check_finds_what_the_bucket_and_the_local_database_do_not_have_of_each_other(tmp_path: Path, bucket: str) -> None:
+    a, b = Replica(tmp_path, bucket, "a"), Replica(tmp_path, bucket, "b")
+    a.execute("INSERT INTO files VALUES ('x', 1, NULL)")
+    a.sync.sync()
+    a.execute("INSERT INTO files VALUES ('y', 2, NULL)")
+    a.sync.sync()
+    b.execute("INSERT INTO files VALUES ('z', 3, NULL)")
+    for replica in (b, a):
+        replica.sync.sync()
+    assert a.sync.check().ok and b.sync.check().ok
+    s3 = S3Access(bucket)
+    first = S3Access(bucket).keys(f"db/changes/{a.sync.replica}/")[0]
+    # The bucket has lost an object of a: a's pushed change is not there, and b has a change that is not there.
+    kept = s3.read_bytes(first)
+    s3.delete_object(first)
+    assert found(a.sync.check()) == [("bucket", "changes that this replica has pushed are not in the bucket", 1)]
+    assert found(b.sync.check()) == [("bucket", "changes of other replicas in the local history are not in the bucket", 1)]
+    assert b.sync.check().issues[0].rows == (("x",),)
+    s3.write_bytes(kept, first)
+    assert a.sync.check().ok and b.sync.check().ok
+    # The bucket has more of a than a's database, as after restoring a backup of the database file.
+    stamp = a.sync.history("files", "y")[0].stamp
+    a.sync._bucket.put_changes(a.sync.replica, 1000, 1000, [Change("files", "t5A", "put", Stamp(stamp.wall_ms + 1, 0, a.sync.replica), {"path": "Z", "size": 1, "note": None})])
+    assert found(a.sync.check()) == [("local", "the bucket has changes of this replica that the local history does not have", 1)]
+    s3.delete_object(s3.keys(f"db/changes/{a.sync.replica}/")[-1])
+    # The bucket has a's change with other values than a's history.
+    a.execute("UPDATE \"dsqlite_image_files\" SET size = 20 WHERE path = 'y'", "UPDATE files SET size = 20 WHERE path = 'y'")
+    assert ("local", "changes of this replica are not in the local history as they are in the bucket", 1) in found(a.sync.check())
+    # b's row is older than a change of a that b has applied.
+    b.execute("UPDATE dsqlite_row SET wall_ms = 1 WHERE key = (SELECT key FROM dsqlite_change WHERE origin = 'remote' LIMIT 1)")
+    assert ("local", "rows are older than a change of another replica that has been applied", 1) in found(b.sync.check())
+    # Registrations.
+    for key in keys(bucket, "replicas"):
+        s3.delete_object(key)
+    assert ("bucket", "the registration of this replica is not in the bucket, so the others do not find its changes", 1) in found(a.sync.check())
+    assert ("bucket", "replicas whose changes have been applied here are not registered in the bucket", 1) in found(a.sync.check())
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_check_finds_a_schema_that_is_not_the_buckets(tmp_path: Path, bucket: str) -> None:
+    wider = "CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER, note TEXT, owner TEXT)"
+    a, other = Replica(tmp_path, bucket, "a"), Replica(tmp_path, bucket, "other", wider)
+    a.execute("INSERT INTO files VALUES ('x', 1, NULL)")
+    a.sync.sync()
+    assert found(other.sync.check()) == [("local", "the bucket has other tables or columns for schema version 1 than this replica", 1)]
+    S3Access(bucket).delete_object(keys(bucket, "schemas")[0])
+    assert found(a.sync.check()) == [("bucket", "the schema of this database is not in the bucket, although this replica has synced with it", 1)]
+    a.sync.sync()  # which the next run of a puts back
+    start_over(other.db)
+    other.new_sync(schema_version=2).change_schema()
+    assert found(a.sync.check()) == [("local", "the schema of this database in the bucket is version 2, and this replica has version 1", 1)]
+    assert a.sync.check(bucket=False).ok
+    with pytest.raises(BucketNotFoundError):
+        Replica(tmp_path, "dsqlite-test-no-such-bucket", "nowhere").sync.check()

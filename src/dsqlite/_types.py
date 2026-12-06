@@ -107,6 +107,50 @@ class Stored:
     size: int = 0  # their size in bytes, as stored (compressed)
 
 
+@dataclass(frozen=True)
+class GlobalSchema:
+    """The schema of a database's synced tables as the bucket has it, which is the one every replica has (Sync.global_schema())."""
+
+    version: int  # the application's number for it: the greatest in the bucket
+    tables: dict[str, str]  # the CREATE TABLE statement of each synced table, as the replica that published it had it
+
+
+@dataclass(frozen=True)
+class CheckIssue:
+    """One kind of inconsistency that Sync.check() found, with the rows or changes that have it."""
+
+    where: Literal["local", "bucket"]  # which side is not as it should be: the local database, or the bucket
+    message: str  # what is wrong
+    table: str | None = None  # the synced table it is about, if it is about rows or changes of one
+    count: int = 1  # how many rows or changes have it
+    rows: tuple[tuple[Any, ...], ...] = ()  # the primary key values of the first few of them
+
+    def __str__(self) -> str:
+        """The issue as one line of text."""
+        text = f"{self.where}: {self.message}"
+        if self.table is not None:
+            text += f' (table "{self.table}", {self.count}, e.g. {", ".join(repr(row[0] if len(row) == 1 else row) for row in self.rows)})'
+        return text
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    """What Sync.check() found: the inconsistencies, and how much it looked at."""
+
+    issues: tuple[CheckIssue, ...] = ()  # none if the local database and the bucket are consistent
+    rows: int = 0  # the rows of the synced tables that were checked
+    objects: int = 0  # the change objects of the bucket that were read
+    changes: int = 0  # the changes in them that were compared with the local database
+    unpushed: int = 0  # local changes that are not in the bucket yet, which is not an inconsistency: the next sync pushes them
+    unpulled: int = 0  # change objects of other replicas that are not applied here yet, likewise: the next sync pulls them
+    bucket: bool = True  # the bucket was compared, not only the local database checked
+
+    @property
+    def ok(self) -> bool:
+        """True if no inconsistency was found."""
+        return not self.issues
+
+
 class DSQLiteError(Exception):
     """Base class for dsqlite errors."""
 
@@ -117,8 +161,9 @@ class TableError(DSQLiteError):
 
 class SchemaMismatchError(DSQLiteError):
     """
-    A remote change does not have the tables and columns of this replica's schema. The schema of the synced tables
-    is fixed for a database in a bucket: an application that changes it starts over (see start_over()).
+    The synced tables of this database do not have the schema that the bucket has for the database, which is the
+    one schema of all its replicas: the bucket has a newer version, or other columns under this version. An
+    application that changes the schema gives it a greater ``schema_version`` and starts over (see start_over()).
     """
 
 
@@ -170,3 +215,11 @@ def values_of(key: str) -> tuple[Any, ...]:
         else:
             values.append(bytes.fromhex(content))
     return tuple(values)
+
+
+EXAMPLES = 5  # how many rows a CheckIssue names
+
+
+def row_issue(where: Literal["local", "bucket"], message: str, table: str, keys: list[str]) -> CheckIssue:
+    """The CheckIssue of rows or changes of a table, by their keys."""
+    return CheckIssue(where, message, table, len(keys), tuple(values_of(key) for key in keys[:EXAMPLES]))

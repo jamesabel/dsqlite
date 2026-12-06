@@ -1,4 +1,4 @@
-"""The "Sync log" tab: the syncs of this computer that moved data, newest first."""
+"""The "Sync log" tab: the syncs of this computer that moved data, and its checks and clearings of the list, newest first."""
 
 from collections.abc import Sequence
 
@@ -6,21 +6,22 @@ from PySide6.QtGui import QShowEvent
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 from .status import TRIGGERS
-from .sync_log import HEADERS, Entry
+from .sync_log import EVENTS, HEADERS, Entry
 from .times import exact
 from .widgets import read_only_table, restore_columns, saved_columns, set_row
 
 NOTE = (
     "The syncs of this computer that sent or received changes of items: a sync that found nothing to send or receive is not listed. "
-    '"Received but outdated" counts changes from other computers that were not applied, because this computer had a newer change of the same item.'
+    '"Received but outdated" counts changes from other computers that were not applied, because this computer had a newer change of the same item. '
+    "A check of the database (DB check) and a clearing of the list (Clear) are listed with their result."
 )
 
 # The widest text each column can hold, which the columns are fitted to (the numbers are narrower than their headers).
-WIDEST = ("yesterday 00:00:00", max(TRIGGERS.values(), key=len), "", "", "")
+WIDEST = ("yesterday 00:00:00", max((*TRIGGERS.values(), *EVENTS.values()), key=len), "", "", "", "No inconsistencies were found")
 
 
 class SyncLogTab(QWidget):
-    """A table of the logged syncs (see SyncLog), with a note on what is listed."""
+    """A table of what is logged (see SyncLog), with a note on what is listed."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -63,6 +64,7 @@ class SyncLogTab(QWidget):
         for row, (entry, texts) in enumerate(zip(entries, shown, strict=True)):
             cells = set_row(self._table, row, (*texts, ""))  # the last is the cell of the empty last column
             cells[0].setToolTip(exact(entry.synced))  # the date and time themselves
+            cells[len(HEADERS) - 1].setToolTip(entry.note)  # the whole result, which can be longer than the column is wide
 
     def cells(self) -> list[list[str]]:
         """The texts of the table, row by row, without the empty last column."""

@@ -1,14 +1,20 @@
 """
 The bucket: object layout, the wire format, and write-once puts.
 
-    <name>/replicas/<replica id>.json.gz                one per replica, so peers can find each other
-    <name>/changes/<replica id>/<first seq>.json.gz     one per push, named by the seq of its first change
-    <name>/snapshots/<time ns>-<replica id>.json.gz     full state, for starting a new replica
+    <name>/schemas/<version>.json.gz                    the schema of the synced tables, one per version of it
+    <root>/replicas/<replica id>.json.gz                one per replica, so peers can find each other
+    <root>/changes/<replica id>/<first seq>.json.gz     one per push, named by the seq of its first change
+    <root>/snapshots/<time ns>-<replica id>.json.gz     full state, for starting a new replica
 
-Every object is written once and never changed. Nothing is deleted but old snapshots: the newest KEPT_SNAPSHOTS stay
-(see Bucket.delete_old_snapshots()), and every registration and change object, so the bucket holds the full history.
+``<root>`` is ``<name>`` for schema version 1 and ``<name>/v<version>`` for a later one: the replicas of each version
+of the schema sync among themselves, apart from what was synced under the versions before.
 
-An object is gzipped JSON: ``format`` (FORMAT), ``kind`` ("replica", "changes" or "snapshot"), ``replica`` (the
+Every object is written once and never changed. Within a version of the schema nothing is deleted but old snapshots:
+the newest KEPT_SNAPSHOTS stay (see Bucket.delete_old_snapshots()), and every registration and change object, so the
+bucket holds the full history of the version. A new version of the schema deletes everything of the earlier ones
+(see Bucket.delete_version()).
+
+An object is gzipped JSON: ``format`` (FORMAT), ``kind`` ("schema", "replica", "changes" or "snapshot"), ``replica`` (the
 replica that wrote it) and what the kind needs. A change in it is the dict of to_wire().
 """
 
@@ -94,6 +100,11 @@ def from_wire(wire: dict[str, Any]) -> Change:
     return Change(table=wire["t"], key=wire["k"], op=wire["o"], stamp=Stamp(wire["w"], wire["c"], wire["r"]), row=row)
 
 
+def wire_text(change: Change) -> str:
+    """A change as text, which is the same for two changes exactly if they are the same write of the same row with the same values."""
+    return json.dumps(to_wire(change), sort_keys=True)
+
+
 def _payload(kind: str, replica: str, changes: list[Change] | None = None, **fields: Any) -> dict[str, Any]:
     """The payload of an object of a kind, written by a replica, with its changes (if it has any) in wire form."""
     payload: dict[str, Any] = {"format": FORMAT, "kind": kind, "replica": replica, **fields}
@@ -114,13 +125,17 @@ class Bucket:
     :param bucket: the S3 bucket
     :param name: the name of the database in the bucket, which starts the key of each of its objects
     :param aws: keyword arguments for awsimple's S3Access (profile, credentials, region)
+    :param schema_version: the version of the schema of the synced tables, whose replicas these objects are of
     """
 
-    def __init__(self, bucket: str, name: str, aws: dict[str, Any]) -> None:
+    def __init__(self, bucket: str, name: str, aws: dict[str, Any], schema_version: int = 1) -> None:
         if not name or "/" in name:
             raise ValueError(f"name must be non-empty and contain no '/', got {name!r}")
+        if schema_version < 1:
+            raise ValueError(f"schema_version must be 1 or greater, got {schema_version!r}")
         self._bucket = bucket
         self._name = name
+        self._root = name if schema_version == 1 else f"{name}/v{schema_version}"
         self._aws = aws
         self._thread = threading.local()  # awsimple wants one S3Access per thread
         self._lock = threading.Lock()  # guards what usage() reads, which every thread adds to
@@ -154,7 +169,37 @@ class Bucket:
 
     def _prefix(self, kind: str) -> str:
         """The start of the keys of this database's objects of a kind: "replicas", "changes" or "snapshots"."""
-        return f"{self._name}/{kind}/"
+        return f"{self._root}/{kind}/"
+
+    # the schema
+
+    def _schema_key(self, version: int) -> str:
+        """The key of the schema object of a version. The version is zero-padded, so the keys list in version order."""
+        return f"{self._name}/schemas/{version:010d}{SUFFIX}"
+
+    def schema_versions(self) -> list[int]:
+        """The versions of the schema that the bucket has, in order."""
+        prefix = f"{self._name}/schemas/"
+        return [int(key.removeprefix(prefix).removesuffix(SUFFIX)) for key in self._keys(prefix)]
+
+    def put_schema(self, replica: str, version: int, tables: dict[str, Any]) -> None:
+        """
+        Write the schema of a version, unless the bucket has that version already: the first replica to write it has
+        settled it, and the others compare theirs with it (get_schema()).
+        """
+        data = dump(_payload("schema", replica, version=version, tables=tables))
+        try:
+            with self._found():
+                self.s3.write_bytes(data, self._schema_key(version), overwrite=False)
+        except S3ObjectAlreadyExists:
+            return
+        with self._lock:
+            self._uploaded_bytes += len(data)
+
+    def get_schema(self, version: int) -> dict[str, Any]:
+        """The schema of a version, by table (see table_schema() in _sql.py)."""
+        tables: dict[str, Any] = self._get(self._schema_key(version))["tables"]
+        return tables
 
     def _changes_key(self, replica: str, seq: int) -> str:
         """The key of the change object of a replica that starts with a seq. The seq is zero-padded, so the keys list in seq order."""
@@ -210,6 +255,11 @@ class Bucket:
         """The keys of a replica's change objects that start after a seq, in order."""
         return self._keys(f"{self._prefix('changes')}{replica}/", start_after=self._changes_key(replica, last_seq))
 
+    @staticmethod
+    def first_seq(key: str) -> int:
+        """The seq of the first change of a change object, which its key ends with."""
+        return int(key.rsplit("/", 1)[1].removesuffix(SUFFIX))
+
     def get_changes(self, key: str) -> tuple[list[Change], int]:
         """The changes of a change object, and the seq of its last one."""
         payload = self._get(key)
@@ -235,16 +285,35 @@ class Bucket:
         the snapshots stay, and nothing is deleted.
         """
         old = self._keys(self._prefix("snapshots"))[:-KEPT_SNAPSHOTS]
+        return len(old) if self._delete(old, "old snapshots") else 0
+
+    def _delete(self, keys: list[str], what: str) -> bool:
+        """Delete objects. Returns False, with a warning that names ``what`` they are, if these credentials may not delete."""
         try:
-            for key in old:
+            for key in keys:
                 with self._found():
                     self.s3.delete_object(key)
         except ClientError as e:
             if e.response.get("Error", {}).get("Code") != "AccessDenied":
                 raise
-            log.warning(f"old snapshots in s3://{self._bucket}/{self._prefix('snapshots')} were not deleted, AWS does not allow these credentials to (s3:DeleteObject): {e}")
-            return 0
-        return len(old)
+            log.warning(f"{what} in s3://{self._bucket}/{self._name}/ were not deleted, AWS does not allow these credentials to (s3:DeleteObject): {e}")
+            return False
+        return True
+
+    def has_objects(self, version: int) -> bool:
+        """True if a replica has registered under a version of the schema, which the first to sync anything does."""
+        root = self._name if version == 1 else f"{self._name}/v{version}"
+        return bool(self._keys(f"{root}/replicas/"))
+
+    def delete_version(self, version: int) -> bool:
+        """
+        Delete everything that was synced under an earlier version of the schema: its registrations, change objects
+        and snapshots, and last its schema, so that a deletion that did not finish is seen and finished by the next
+        replica. A schema change makes all of it useless. Returns False if these credentials may not delete.
+        """
+        root = self._name if version == 1 else f"{self._name}/v{version}"
+        keys = [key for kind in ("replicas", "changes", "snapshots") for key in self._keys(f"{root}/{kind}/")]
+        return self._delete([*keys, self._schema_key(version)], f"the objects of schema version {version}")
 
     def newest_snapshot(self) -> str | None:
         """The key of the newest snapshot, or None if there is no snapshot."""

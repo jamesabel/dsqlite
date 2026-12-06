@@ -5,7 +5,7 @@ Rows are read by index, so the application's Database may use the default row fa
 """
 
 from collections.abc import Sequence
-from dataclasses import astuple
+from dataclasses import astuple, dataclass
 from typing import Any
 
 from msqlite import Database, Transaction
@@ -20,14 +20,16 @@ from ._sql import (
     Table,
     check_database,
     install,
+    own_triggers,
     quote_identifier,
     read_table,
     remove_all,
     remove_unsynced,
     same_stamp,
     stamp_columns,
+    table_schema,
 )
-from ._types import Change, HistoryError, SchemaMismatchError, Stamp, TableError, TargetChangedError, key_of, values_of
+from ._types import Change, CheckIssue, HistoryError, SchemaMismatchError, Stamp, TableError, TargetChangedError, key_of, row_issue, values_of
 
 # Conditions on dsqlite_change (alias c), for Local._read():
 _CURRENT = f"EXISTS (SELECT 1 FROM dsqlite_row AS r WHERE r.tbl = c.tbl AND r.key = c.key AND {same_stamp('r', 'c')})"  # the change is the current state of its row
@@ -44,7 +46,7 @@ def _peer_positions(tx: Transaction) -> dict[str, int]:
     return {str(row[0]): int(row[1]) for row in tx.execute("SELECT replica, last_seq FROM dsqlite_peer").fetchall()}
 
 
-START_OVER = "The schema of the synced tables is fixed for a database in a bucket: after a schema change, start over (dsqlite.start_over())."
+START_OVER = "A schema change takes a greater schema_version and a new start (dsqlite.start_over())."
 
 
 def start_over(db: Database) -> None:
@@ -53,12 +55,28 @@ def start_over(db: Database) -> None:
     The application's tables and their rows are not touched. No Sync of the database may be in use.
 
     The next Sync created on the database starts from scratch, as on a database dsqlite has never seen: a new
-    replica, whose existing rows are recorded as written at that moment. This is how an application changes the
-    schema of its synced tables, or moves a database to another bucket or name: it starts over under a name that
-    nothing has synced under yet, on every computer. dsqlite takes no other part in a migration.
+    replica, whose existing rows are recorded as there before any synced write: another replica's state of a row
+    wins over them, and rows that only this database has are added to the others. This is how an application changes the
+    schema of its synced tables, or moves a database to another bucket or name. For a schema change it changes its
+    tables, starts over and creates its Sync with a greater ``schema_version``, on every computer. dsqlite takes no
+    other part in a migration.
     """
     with db.write() as tx:
         remove_all(tx)
+
+
+@dataclass
+class LocalCheck:
+    """What Local.check() found in the local database, and what of it is to be compared with the bucket: all as of one moment."""
+
+    issues: list[CheckIssue]  # the inconsistencies within the database
+    rows: int  # the rows of the synced tables
+    registered: bool  # this replica has recorded its id in the bucket
+    positions: dict[str, int]  # per peer, the last seq of its changes applied here
+    stamps: dict[tuple[str, str], Stamp]  # the winning stamp of each row, by table and key
+    pushed: list[Change]  # the local changes that are recorded as pushed
+    unpushed: list[Change]  # and those that are not
+    remote: set[tuple[str, str, Stamp]]  # the table, key and stamp of each change of another replica in the history
 
 
 class Local:
@@ -73,9 +91,11 @@ class Local:
     :param tables: the names of the tables to sync
     :param target: where the database syncs (the bucket and name), which then stays the same: a database that has
         synced somewhere else is refused with TargetChangedError. None for no such check.
+    :param schema_version: the application's version of the schema of the synced tables, which then stays the same
+        too: a database that has synced under another version is refused with SchemaMismatchError
     """
 
-    def __init__(self, db: Database, tables: Sequence[str], target: str | None = None) -> None:
+    def __init__(self, db: Database, tables: Sequence[str], target: str | None = None, schema_version: int = 1) -> None:
         if not tables:
             raise TableError("no tables to sync")
         self.db = db
@@ -87,7 +107,12 @@ class Local:
                 if recorded is not None and recorded != target:
                     raise TargetChangedError(f"this database has synced with {recorded}: to sync it with {target}, start over (dsqlite.start_over())")
                 tx.execute("UPDATE dsqlite_state SET target = ?", (target,))
+            recorded = tx.execute("SELECT schema_version FROM dsqlite_state").fetchone()[0]
+            if recorded is not None and recorded != schema_version:
+                raise SchemaMismatchError(f"this database has synced under schema version {recorded}, not {schema_version}. {START_OVER}")
+            tx.execute("UPDATE dsqlite_state SET schema_version = ?", (schema_version,))
             self.tables = {name: read_table(tx, name) for name in tables}
+            self.schema = {name: table_schema(tx, name) for name in sorted(self.tables)}  # as the bucket has it (see Bucket.put_schema())
             for table in self.tables.values():
                 install(tx, table)
             remove_unsynced(tx, self.tables)
@@ -244,6 +269,47 @@ class Local:
                 tx.execute("INSERT INTO dsqlite_peer (replica, last_seq) VALUES (?1, ?2) ON CONFLICT (replica) DO UPDATE SET last_seq = MAX(last_seq, ?2)", (replica, last_seq))
             tx.execute("UPDATE dsqlite_state SET applying = 0, objects_since_snapshot = objects_since_snapshot + ?", (objects,))
         return applied, superseded
+
+    # check
+
+    def check(self) -> LocalCheck:
+        """
+        Check the database against itself: SQLite's own integrity check, the triggers, and each synced table against
+        what is recorded of it (see Table.check_sql()). It reads the whole of the synced tables and of the history,
+        in one read transaction, and changes nothing.
+        """
+        issues: list[CheckIssue] = []
+        with self.db.read() as tx:
+            faults = [str(row[0]) for row in tx.execute("PRAGMA integrity_check").fetchall()]
+            if faults != ["ok"]:
+                issues.append(CheckIssue("local", f"SQLite's integrity check of the database file: {'; '.join(faults[:5])}", count=len(faults)))
+            triggers = {name: sql for name, _table_name, sql in own_triggers(tx)}
+            rows = 0
+            for table in self.tables.values():
+                if any(triggers.get(name) != sql for name, sql in table.triggers().items()):
+                    issues.append(
+                        CheckIssue(
+                            "local", f'the change-capture triggers of table "{table.name}" are not there or not as they should be: its writes are not recorded until a Sync is created again'
+                        )
+                    )
+                rows += int(tx.execute(f"SELECT COUNT(*) FROM {table.quoted}").fetchone()[0])
+                for message, select in table.check_sql():
+                    keys = [str(row[0]) for row in tx.execute(select).fetchall() if row[0] is not None]
+                    if keys:
+                        issues.append(row_issue("local", message, table.name, keys))
+            pushed_seq, registered = tx.execute("SELECT pushed_seq, registered FROM dsqlite_state").fetchone()
+            stamps = {(str(row[0]), str(row[1])): Stamp(row[2], row[3], row[4]) for row in tx.execute(f"SELECT tbl, key, {STAMP_COLUMNS} FROM dsqlite_row").fetchall()}
+            remote = tx.execute(f"SELECT tbl, key, {STAMP_COLUMNS} FROM dsqlite_change WHERE origin = 'remote'").fetchall()
+            return LocalCheck(
+                issues=issues,
+                rows=rows,
+                registered=bool(registered),
+                positions=_peer_positions(tx),
+                stamps=stamps,
+                pushed=self._read(tx, "c.origin = 'local' AND c.seq <= ?", (pushed_seq,)),
+                unpushed=self._read(tx, "c.origin = 'local' AND c.seq > ?", (pushed_seq,)),
+                remote={(str(row[0]), str(row[1]), Stamp(row[2], row[3], row[4])) for row in remote if row[0] in self.tables},
+            )
 
     # bookkeeping
 

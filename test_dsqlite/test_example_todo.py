@@ -1124,6 +1124,10 @@ def test_clear_deletes_the_entire_list_on_every_computer_and_in_the_bucket(windo
         assert other.follow() is True
         assert other.store.items() == [] and other.version == 2
         other.store.add("bread", "", "")  # and the list is in use again
+        # A computer that has only just started listening again may miss the notification of a push, and would then
+        # find it at its next poll, a minute away: here and below, it is asked to look.
+        wait_for(lambda: not other.sync.status.unpushed)
+        window._sync.wake()
         wait_for(lambda: [item.title for item in window._store.items()] == ["bread"])
         assert other.follow() is False  # nothing to follow
 
@@ -1136,8 +1140,6 @@ def test_clear_deletes_the_entire_list_on_every_computer_and_in_the_bucket(windo
         assert window._items == [] and window._session.version == 3
         assert window._sync.failure is None
         window._store.add("tea", "", "")
-        # The other computer has only just started listening again, so it may miss the notification of this push and
-        # would then find it at its next poll, a minute away: ask it to look.
         wait_for(lambda: not window._sync.status.unpushed)
         other.sync.wake()
         wait_for(lambda: [item.title for item in other.store.items()] == ["tea"])

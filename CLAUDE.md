@@ -40,6 +40,8 @@ uv run --group example python -m example.todo   # the PySide6 todo list example,
   seconds each of its two tests runs (default 30), `DSQLITE_STRESS_SEED` repeats a run's operations (a run prints
   its seed), `DSQLITE_STRESS_NODES` the number of nodes (default 5). Run it after a change to the syncing. The nodes taken in
   turn have `keep_changes_s=0`, so every snapshot deletes change objects; those with threads must not (see below).
+  With 0, what a node wrote before its first sync counts as written at that sync (`Node._written_again()`). A
+  failure prints every node's history of the rows that differ.
 - mypy's compiled extension crashes on import under a pre-release interpreter. If `uv run mypy` exits with an access
   violation, check `uv run python -VV` and recreate the venv on a released Python
   (`uv venv --clear --python <path to python 3.15.x>`).
@@ -173,8 +175,9 @@ dsqlite's tables live in the application's database, created by `db.migrate(MIGR
 - **A replica that is new to the bucket pulls before its first push** (`Sync._cycle()`; new means
   `dsqlite_state.pulled_at IS NULL`: first sync, after `start_over()` or `new_replica_id()`, which also clears the
   peer positions). The pull notes every row it is given (`dsqlite_seen`). `Local.reconcile()` then gives a new
-  stamp to each row state that the pull did not give and that is no later than the greatest ack clock (what the
-  others may have forgotten), and marks the local changes up to that clock that are not their row's state as
+  stamp to each row state that the pull did not give, that is no later than the greatest ack clock and that is
+  older than `keep_changes_s` (what the others may have forgotten a delete of: without the age, a write made just
+  before the first sync beat a later one of another replica, which the stress test found), and marks the local changes up to that clock that are not their row's state as
   `unsent`: they stay in the history and are never pushed. While the first pull is held, a new replica pushes
   only if the bucket has no ack yet.
 - **One `S3Access` per thread** (an awsimple requirement); `Bucket.s3` is thread-local. `Bucket.usage()` (the public

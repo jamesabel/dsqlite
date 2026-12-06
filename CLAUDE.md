@@ -38,7 +38,8 @@ uv run --group example python -m example.todo   # the PySide6 todo list example,
   skipped in CI (the owner, 2026-12-06), by the environment variable `CI` that GitHub Actions sets: nodes that write, sync, restart, crash in a push, join late and clear the database at random, in turn
   and at once with background threads, checked against an oracle and `Sync.check()`. `DSQLITE_STRESS_S` is the
   seconds each of its two tests runs (default 30), `DSQLITE_STRESS_SEED` repeats a run's operations (a run prints
-  its seed), `DSQLITE_STRESS_NODES` the number of nodes (default 5). Run it after a change to the syncing.
+  its seed), `DSQLITE_STRESS_NODES` the number of nodes (default 5). Run it after a change to the syncing. The nodes taken in
+  turn have `keep_changes_s=0`, so every snapshot deletes change objects; those with threads must not (see below).
 - mypy's compiled extension crashes on import under a pre-release interpreter. If `uv run mypy` exits with an access
   violation, check `uv run python -VV` and recreate the venv on a released Python
   (`uv venv --clear --python <path to python 3.15.x>`).
@@ -135,10 +136,47 @@ dsqlite's tables live in the application's database, created by `db.migrate(MIGR
   long as a pass applies something. It must never end the background thread, or one object strands the replica.
 - **One snapshot serves all replicas.** A due snapshot is uploaded only if the newest in the bucket is the one this
   replica already knows (`dsqlite_state.snapshot_seen`), and `_snapshot_due()` staggers replicas by their id.
-- **Bucket objects are never overwritten**, and only old snapshots are deleted (the owner's decision, 2026-12-05,
-  for the bucket's cost): each new snapshot deletes all but the newest two (`Bucket.delete_old_snapshots()`).
-  Registrations and change objects are never deleted, so a replica can be offline indefinitely and the bucket holds
-  the full history. All writes go through `Bucket._put_once()`.
+- **Bucket objects are never overwritten**, and what is deleted is what a snapshot has replaced (the owner,
+  2026-12-05 for snapshots, 2026-12-06 for change objects, for the bucket's cost): each new snapshot deletes the
+  snapshots but the newest two (`Bucket.delete_old_snapshots()`) and the change objects that every snapshot left
+  includes and that S3 has had for longer than `keep_changes_s` (`Bucket.collect()`, default 30 days, `None` for
+  never). Registrations are never deleted. All writes go through `Bucket._put_once()`.
+- **A replica that has not pulled for half of `keep_changes_s` starts from the newest snapshot again**
+  (`Sync._from_snapshot()`, `dsqlite_state.pulled_at`, set when a pull leaves nothing held), so a replica can be
+  offline indefinitely although change objects are deleted. `snapshot_applied` keeps it from reading the same
+  snapshot twice. `Sync.snapshot()` does the same before it uploads: every snapshot must include what the deleted
+  objects had. A snapshot that names this replica's id with a position beyond what it has pushed is a
+  `ReplicaIdConflictError`, since the change object that would have shown the conflict may be gone. Half of the
+  time is the margin for clocks and for a pull in progress: do not make `collect()` delete younger objects.
+- **A snapshot is in parts** (`<root>/snapshot-parts/<time>-<replica>/<number>`, about `SNAPSHOT_PART_BYTES` each),
+  and its object under `snapshots/`, written last, has the positions and the number of parts. `Local.snapshot()`
+  is a context that reads the rows as they are asked for (`Local._stream()`), and `_from_snapshot()` applies a
+  part per transaction, the positions last, so neither side holds the database in memory.
+- **`FORMAT` is 2** since snapshots are in parts and change objects are deleted: a dsqlite that knows format 1
+  stops with `FormatError` instead of missing deleted changes. Objects of format 1 are still read.
+- **`Sync.check()` does not take a deleted change object for a lost one**: a change that is missing in the bucket
+  is fine if the newest snapshot has it or a later write of its row, if the snapshot lacks the row and it is not
+  there locally either (a forgotten delete), or if the change objects have a later write of the row.
+- **A tombstone is dropped only when every replica has applied it** (the owner, 2026-12-06: not by age alone, so
+  G3 stays exact). Each replica writes an ack (`<root>/acks/<replica>/<time>`, `Bucket.put_ack()`: its positions,
+  its clock and its last local seq) after a sync that left nothing held and nothing unpushed, at most
+  `ACKS_PER_KEEP` times per `keep_changes_s`. `Sync._ack()` drops the tombstones of its history up to its own last
+  ack (`Local.drop_tombstones()`) once the newest ack of every registered, not retired replica has all the
+  positions of that ack, this replica has everything such a replica had pushed, and the tombstone is older than
+  `keep_changes_s`. The history (`dsqlite_change`) keeps the delete.
+- **Why that is enough**: a write with a lesser stamp than a dropped tombstone must never arrive. A replica that
+  has acked has pushed everything older (an ack needs nothing unpushed) and stamps later writes above what it has
+  applied. `Sync.retire()` (`<root>/replicas/<id>.retired`) takes a replica out of the set, and `_join()` raises
+  `RetiredError` for it before it can push. Do not let anything else push old stamps.
+- **Every replica registers at its first sync**, also one that only reads (`Sync._join()`), so the others wait for
+  its ack. `Bucket.members()` is the one listing for registrations and retirements.
+- **A replica that is new to the bucket pulls before its first push** (`Sync._cycle()`; new means
+  `dsqlite_state.pulled_at IS NULL`: first sync, after `start_over()` or `new_replica_id()`, which also clears the
+  peer positions). The pull notes every row it is given (`dsqlite_seen`). `Local.reconcile()` then gives a new
+  stamp to each row state that the pull did not give and that is no later than the greatest ack clock (what the
+  others may have forgotten), and marks the local changes up to that clock that are not their row's state as
+  `unsent`: they stay in the history and are never pushed. While the first pull is held, a new replica pushes
+  only if the bucket has no ack yet.
 - **One `S3Access` per thread** (an awsimple requirement); `Bucket.s3` is thread-local. `Bucket.usage()` (the public
   `Sync.usage`) adds up the request counts awsimple keeps in each of them (`S3Access.usage`). `Bucket.stored()` (the
   public `Sync.stored()`) lists the database's objects for their number and size.

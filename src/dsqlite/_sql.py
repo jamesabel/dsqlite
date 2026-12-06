@@ -119,6 +119,32 @@ MIGRATIONS: list[tuple[int, str]] = [
         UPDATE dsqlite_state SET schema_version = 1 WHERE registered = 1 OR bootstrapped = 1;
         """,
     ),
+    (
+        5,
+        """
+        -- When the last pull that left nothing behind started (time.time()). A replica that has not pulled for long
+        -- may lack change objects that have since been deleted from the bucket, and starts from a snapshot again.
+        -- (`bootstrapped` is not used any more.) A replica that has never pulled everything has no time here: it
+        -- is new to the bucket. One that synced before this was recorded is not new, and pulled long ago.
+        ALTER TABLE dsqlite_state ADD COLUMN pulled_at REAL;
+        UPDATE dsqlite_state SET pulled_at = 0 WHERE registered = 1 OR bootstrapped = 1;
+        -- The snapshot that this replica last started from, which it need not read again.
+        ALTER TABLE dsqlite_state ADD COLUMN snapshot_applied TEXT;
+        -- When this replica last looked whether to write to the bucket what it has applied (time.time()).
+        ALTER TABLE dsqlite_state ADD COLUMN acked_at REAL;
+        -- 1 for a local change that is never pushed: one that was no longer its row's state when this replica, new
+        -- to the bucket, had pulled for the first time, and that a replica which has forgotten a delete of the row
+        -- would take for a new row (see Local.reconcile()). It stays in the history.
+        ALTER TABLE dsqlite_change ADD COLUMN unsent INTEGER NOT NULL DEFAULT 0;
+        -- Scratch. The rows that the bucket has given a replica that is new to it, until its first pull is done:
+        -- what it has of the others is what the bucket does not know.
+        CREATE TABLE dsqlite_seen (
+            tbl TEXT NOT NULL,
+            key TEXT NOT NULL,
+            PRIMARY KEY (tbl, key)
+        ) WITHOUT ROWID;
+        """,
+    ),
 ]
 
 # The time and counter of the stamp of a row that was there before dsqlite recorded its writes: less than any write's.

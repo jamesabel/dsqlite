@@ -4,7 +4,9 @@ The local half of dsqlite: change capture, history, and applying remote changes.
 Rows are read by index, so the application's Database may use the default row factory or sqlite3.Row.
 """
 
-from collections.abc import Sequence
+import heapq
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import astuple, dataclass
 from typing import Any
 
@@ -17,6 +19,7 @@ from ._sql import (
     SEQ,
     STAMP,
     STAMP_COLUMNS,
+    TICK,
     Table,
     check_database,
     install,
@@ -34,6 +37,7 @@ from ._types import Change, CheckIssue, DifferentSchemaError, HistoryError, Loca
 # Conditions on dsqlite_change (alias c), for Local._read():
 _CURRENT = f"EXISTS (SELECT 1 FROM dsqlite_row AS r WHERE r.tbl = c.tbl AND r.key = c.key AND {same_stamp('r', 'c')})"  # the change is the current state of its row
 _HAS_STAMP = " AND ".join(f"c.{column} = ?" for column in STAMP)  # the change has the stamp given as parameters
+_BATCH = 1000  # the rows that Local._stream() reads at a time
 
 
 def _replica(tx: Transaction) -> str:
@@ -77,6 +81,17 @@ class LocalCheck:
     pushed: list[Change]  # the local changes that are recorded as pushed
     unpushed: list[Change]  # and those that are not
     remote: set[tuple[str, str, Stamp]]  # the table, key and stamp of each change of another replica in the history
+    live: set[tuple[str, str]]  # the table and key of each row that is recorded as there, not deleted
+
+
+@dataclass(frozen=True)
+class Applied:
+    """What a replica has applied as of one moment, which it writes to the bucket for the others (see Local.applied())."""
+
+    positions: dict[str, int]  # per replica, the last seq of its changes that is applied here; its own: that is in the bucket
+    clock: tuple[int, int]  # the time and counter of the hybrid logical clock: no stamp here is greater
+    seq: int  # the last seq of the local history
+    unpushed: bool  # there are local changes that are not in the bucket
 
 
 class Local:
@@ -145,10 +160,28 @@ class Local:
                 f"FROM dsqlite_change AS c LEFT JOIN {table.shadow} AS i ON i.{SEQ} = c.seq WHERE c.tbl = ? AND {where}",
                 (table.name, *parameters),
             ).fetchall()
-            for row in rows:
-                image = dict(zip(table.columns, row[7:], strict=True)) if row[2] == "put" else None
-                found.append((row[0], Change(table=table.name, key=row[1], op=row[2], stamp=Stamp(row[3], row[4], row[5]), row=image, origin=row[6])))
+            found.extend(self._change(table, row) for row in rows)
         return [change for _seq, change in sorted(found, key=lambda item: item[0])]
+
+    @staticmethod
+    def _change(table: Table, row: Sequence[Any]) -> tuple[int, Change]:
+        """The seq and the change of a row of the SELECT of _read()."""
+        image = dict(zip(table.columns, row[7:], strict=True)) if row[2] == "put" else None
+        return row[0], Change(table=table.name, key=row[1], op=row[2], stamp=Stamp(row[3], row[4], row[5]), row=image, origin=row[6])
+
+    def _stream(self, tx: Transaction, table: Table, where: str) -> Iterator[tuple[int, Change]]:
+        """
+        As _read() for one table, but read from the database as it is asked for, a batch at a time: each change with
+        its seq, in seq order. It is for what may not fit in memory, and is only good inside its transaction.
+        """
+        cursor = tx.execute(
+            f"SELECT c.seq, c.key, c.op, {stamp_columns('c')}, c.origin, {table.column_list('i')} "
+            f"FROM dsqlite_change AS c LEFT JOIN {table.shadow} AS i ON i.{SEQ} = c.seq WHERE c.tbl = ? AND {where} ORDER BY c.seq",
+            (table.name,),
+        )
+        while rows := cursor.fetchmany(_BATCH):
+            for row in rows:
+                yield self._change(table, row)
 
     # history
 
@@ -205,7 +238,7 @@ class Local:
     def local_changes(self, first: int, last: int) -> list[Change]:
         """The local changes in a seq range, in order. Writers are serialized, so a committed range holds only whole transactions."""
         with self.db.read() as tx:
-            return self._read(tx, "c.origin = 'local' AND c.seq BETWEEN ? AND ?", (first, last))
+            return self._read(tx, "c.origin = 'local' AND c.unsent = 0 AND c.seq BETWEEN ? AND ?", (first, last))
 
     def finish_push(self, last: int, uploaded: bool = True) -> None:
         """
@@ -226,11 +259,12 @@ class Local:
         with self.db.read() as tx:
             return _peer_positions(tx)
 
-    def apply(self, changes: Sequence[Change], positions: dict[str, int], objects: int = 0) -> tuple[int, int]:
+    def apply(self, changes: Sequence[Change], positions: dict[str, int], objects: int = 0, seen: bool = False) -> tuple[int, int]:
         """
         Apply remote changes in one transaction and advance the peer positions with them. A change is written to its
         table only if its stamp is greater than the row's current one; every change is recorded in the history.
-        ``objects`` is how many change objects the changes are, which count towards the next snapshot.
+        ``objects`` is how many change objects the changes are, which count towards the next snapshot. ``seen``
+        notes the row of each change as one that the bucket has (see reconcile()).
         Returns (changes that won, changes that were superseded).
 
         Raises SchemaMismatchError if a change does not fit the local schema, and sqlite3.IntegrityError if writing
@@ -247,6 +281,8 @@ class Local:
                 self._check(table, change)
                 stamp = change.stamp
                 newest = max(newest, stamp)
+                if seen:
+                    tx.execute("INSERT OR IGNORE INTO dsqlite_seen (tbl, key) VALUES (?, ?)", (table.name, change.key))
                 recorded = tx.execute(
                     f"INSERT OR IGNORE INTO dsqlite_change ({CHANGE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, 'remote')",
                     (table.name, change.key, change.op, *astuple(stamp)),
@@ -298,7 +334,8 @@ class Local:
                     if keys:
                         issues.append(row_issue("local", message, table.name, keys))
             pushed_seq, registered = tx.execute("SELECT pushed_seq, registered FROM dsqlite_state").fetchone()
-            stamps = {(str(row[0]), str(row[1])): Stamp(row[2], row[3], row[4]) for row in tx.execute(f"SELECT tbl, key, {STAMP_COLUMNS} FROM dsqlite_row").fetchall()}
+            recorded = tx.execute(f"SELECT tbl, key, {STAMP_COLUMNS}, deleted FROM dsqlite_row").fetchall()
+            stamps = {(str(row[0]), str(row[1])): Stamp(row[2], row[3], row[4]) for row in recorded}
             remote = tx.execute(f"SELECT tbl, key, {STAMP_COLUMNS} FROM dsqlite_change WHERE origin = 'remote'").fetchall()
             return LocalCheck(
                 issues=issues,
@@ -306,9 +343,10 @@ class Local:
                 registered=bool(registered),
                 positions=_peer_positions(tx),
                 stamps=stamps,
-                pushed=self._read(tx, "c.origin = 'local' AND c.seq <= ?", (pushed_seq,)),
-                unpushed=self._read(tx, "c.origin = 'local' AND c.seq > ?", (pushed_seq,)),
+                pushed=self._read(tx, "c.origin = 'local' AND c.unsent = 0 AND c.seq <= ?", (pushed_seq,)),
+                unpushed=self._read(tx, "c.origin = 'local' AND c.unsent = 0 AND c.seq > ?", (pushed_seq,)),
                 remote={(str(row[0]), str(row[1]), Stamp(row[2], row[3], row[4])) for row in remote if row[0] in self.tables},
+                live={(str(row[0]), str(row[1])) for row in recorded if not row[5]},
             )
 
     # bookkeeping
@@ -319,12 +357,12 @@ class Local:
             return bool(tx.execute("SELECT EXISTS (SELECT 1 FROM dsqlite_change WHERE origin = 'local' AND seq > (SELECT pushed_seq FROM dsqlite_state))").fetchone()[0])
 
     def flag(self, name: str) -> bool:
-        """The ``registered`` or ``bootstrapped`` flag."""
+        """The ``registered`` flag."""
         with self.db.read() as tx:
             return bool(tx.execute(f"SELECT {quote_identifier(name)} FROM dsqlite_state").fetchone()[0])
 
     def set_flag(self, name: str) -> None:
-        """Set the ``registered`` or ``bootstrapped`` flag, which then stays set."""
+        """Set the ``registered`` flag, which then stays set."""
         with self.db.write() as tx:
             tx.execute(f"UPDATE dsqlite_state SET {quote_identifier(name)} = 1")
 
@@ -334,25 +372,147 @@ class Local:
         has recorded locally is pushed again under the new id, which is harmless because applying is idempotent.
         """
         with self.db.write() as tx:
-            tx.execute("UPDATE dsqlite_state SET replica = lower(hex(randomblob(16))), registered = 0, pushed_seq = 0, pending_first = NULL, pending_last = NULL")
+            # It is new to the bucket: it pulls everything again, which tells what the bucket has of its rows.
+            tx.execute(
+                "UPDATE dsqlite_state SET replica = lower(hex(randomblob(16))), registered = 0, pushed_seq = 0, pending_first = NULL, pending_last = NULL, "
+                "pulled_at = NULL, snapshot_applied = NULL, acked_at = NULL"
+            )
+            tx.execute("DELETE FROM dsqlite_peer")
+            tx.execute("DELETE FROM dsqlite_seen")
             self.replica = _replica(tx)
         return self.replica
 
     # snapshot
 
-    def snapshot(self) -> tuple[list[Change], dict[str, int]]:
+    @contextmanager
+    def snapshot(self) -> Iterator[tuple[Iterator[Change], dict[str, int]]]:
         """
         A consistent view of every synced row's current state (including tombstones), with the position in each
         replica's changes that the view includes (this replica's own being what it has pushed). A replica that has
         pushed nothing has no position: it is not registered in the bucket, so it is nobody's peer yet.
+
+        The changes are read from the database as they are asked for, in seq order, so a database that does not fit
+        in memory can be uploaded. That is why this is a context: they are one read transaction, which ends with it.
         """
         with self.db.read() as tx:
-            changes = self._read(tx, _CURRENT)
             positions = _peer_positions(tx)
             pushed = int(tx.execute("SELECT pushed_seq FROM dsqlite_state").fetchone()[0])
-        if pushed:
-            positions[self.replica] = pushed
-        return changes, positions
+            if pushed:
+                positions[self.replica] = pushed
+            streams = [self._stream(tx, table, _CURRENT) for table in self.tables.values()]
+            yield (change for _seq, change in heapq.merge(*streams, key=lambda item: item[0])), positions
+
+    def pushed_seq(self) -> int:
+        """The seq up to which every local change is in the bucket."""
+        with self.db.read() as tx:
+            return int(tx.execute("SELECT pushed_seq FROM dsqlite_state").fetchone()[0])
+
+    def pulled(self) -> tuple[float | None, str | None]:
+        """
+        When the last pull that left nothing behind started (time.time(); None if there has been none), and the key
+        of the snapshot that this replica last started from (None if it has started from none).
+        """
+        with self.db.read() as tx:
+            pulled_at, snapshot_applied = tx.execute("SELECT pulled_at, snapshot_applied FROM dsqlite_state").fetchone()
+        return (None if pulled_at is None else float(pulled_at)), (None if snapshot_applied is None else str(snapshot_applied))
+
+    def reconcile(self, floor: tuple[int, int] | None, started: float) -> int:
+        """
+        The end of the first pull of a replica that is new to the bucket, which started at ``started``: give a new
+        stamp to what this database has that the bucket may have forgotten. Returns how many rows got one.
+
+        The others forget that a row was deleted once all of them have applied the delete (drop_tombstones()), and
+        no stamp of what they have forgotten is greater than ``floor`` (the time and counter of the greatest clock
+        they have written to the bucket; None if they have written none). A row state here that is no later than
+        that, and that the pull has not given this replica, would be taken by those that have forgotten and
+        refused by those that have not. So it becomes a write of now, which all take: a row that only this database
+        has is added to the others, also if they once deleted it.
+
+        A local change from up to then that is not its row's state (any more) is never pushed (``unsent``): where
+        the delete that beat it is forgotten, it would be taken for a new row.
+        """
+        touched = 0
+        with self.db.write() as tx:
+            if floor is not None:
+                tx.execute("UPDATE dsqlite_state SET wall_ms = ?1, counter = ?2 WHERE (wall_ms, counter) < (?1, ?2)", floor)
+                for table in self.tables.values():
+                    unknown = tx.execute(
+                        f"SELECT r.key, r.deleted, {stamp_columns('r')} FROM dsqlite_row AS r WHERE r.tbl = ? AND (r.wall_ms, r.counter) <= (?, ?) "
+                        "AND NOT EXISTS (SELECT 1 FROM dsqlite_seen AS s WHERE s.tbl = r.tbl AND s.key = r.key)",
+                        (table.name, *floor),
+                    ).fetchall()
+                    for key, deleted, *stamp in unknown:
+                        before = tx.execute(f"SELECT c.seq FROM dsqlite_change AS c WHERE c.tbl = ? AND c.key = ? AND {_HAS_STAMP}", (table.name, key, *stamp)).fetchone()
+                        tx.execute(TICK)
+                        recorded = tx.execute(
+                            f"INSERT INTO dsqlite_change ({CHANGE_COLUMNS}) SELECT ?, ?, ?, {STAMP_COLUMNS}, 'local' FROM dsqlite_state",
+                            (table.name, key, "delete" if deleted else "put"),
+                        )
+                        if not deleted:
+                            tx.execute(
+                                f"INSERT INTO {table.shadow} ({SEQ}, {table.column_list()}) SELECT ?, {table.column_list()} FROM {table.shadow} WHERE {SEQ} = ?",
+                                (recorded.lastrowid, before[0]),
+                            )
+                        tx.execute(f"UPDATE dsqlite_row SET ({STAMP_COLUMNS}) = (SELECT {STAMP_COLUMNS} FROM dsqlite_state) WHERE tbl = ? AND key = ?", (table.name, key))
+                        touched += 1
+                tx.execute(
+                    "UPDATE dsqlite_change AS c SET unsent = 1 WHERE c.origin = 'local' AND c.seq > (SELECT pushed_seq FROM dsqlite_state) AND (c.wall_ms, c.counter) <= (?, ?) "
+                    f"AND NOT EXISTS (SELECT 1 FROM dsqlite_row AS r WHERE r.tbl = c.tbl AND r.key = c.key AND {same_stamp('r', 'c')})",
+                    floor,
+                )
+            tx.execute("DELETE FROM dsqlite_seen")
+            tx.execute("UPDATE dsqlite_state SET pulled_at = ?", (started,))
+        return touched
+
+    def applied(self) -> Applied:
+        """What this replica has applied, as of now (see Applied)."""
+        tables = ", ".join("?" for _table in self.tables)
+        with self.db.read() as tx:
+            positions = _peer_positions(tx)
+            own = tx.execute(
+                f"SELECT MAX(seq) FROM dsqlite_change WHERE origin = 'local' AND tbl IN ({tables}) AND seq <= (SELECT pushed_seq FROM dsqlite_state)", tuple(self.tables)
+            ).fetchone()[0]
+            wall_ms, counter = tx.execute("SELECT wall_ms, counter FROM dsqlite_state").fetchone()
+            seq = tx.execute("SELECT MAX(seq) FROM dsqlite_change").fetchone()[0]
+            unpushed = tx.execute("SELECT EXISTS (SELECT 1 FROM dsqlite_change WHERE origin = 'local' AND seq > (SELECT pushed_seq FROM dsqlite_state))").fetchone()[0]
+        if own:
+            positions[self.replica] = int(own)
+        return Applied(positions, (int(wall_ms), int(counter)), int(seq or 0), bool(unpushed))
+
+    def drop_tombstones(self, seq: int, before_ms: int) -> int:
+        """
+        Forget that rows were deleted: those whose delete is in the local history up to ``seq`` and has a stamp of
+        before the time ``before_ms``. The caller knows that every replica has applied them (see Sync._ack()). The
+        deletes stay in the history. Returns how many were forgotten.
+        """
+        with self.db.write() as tx:
+            dropped = tx.execute(
+                "DELETE FROM dsqlite_row WHERE deleted = 1 AND wall_ms < ? AND EXISTS "
+                f"(SELECT 1 FROM dsqlite_change AS c WHERE c.tbl = dsqlite_row.tbl AND c.key = dsqlite_row.key AND {same_stamp('c', 'dsqlite_row')} AND c.seq <= ?)",
+                (before_ms, seq),
+            )
+            return int(dropped.rowcount)
+
+    def acked_at(self) -> float | None:
+        """When this replica last looked whether to write what it has applied to the bucket (time.time()), if it has."""
+        with self.db.read() as tx:
+            acked_at = tx.execute("SELECT acked_at FROM dsqlite_state").fetchone()[0]
+        return None if acked_at is None else float(acked_at)
+
+    def set_acked(self, at: float) -> None:
+        """Record that this replica has looked whether to write what it has applied to the bucket."""
+        with self.db.write() as tx:
+            tx.execute("UPDATE dsqlite_state SET acked_at = ?", (at,))
+
+    def set_pulled(self, started: float) -> None:
+        """Record that a pull that started at this time has left nothing behind."""
+        with self.db.write() as tx:
+            tx.execute("UPDATE dsqlite_state SET pulled_at = ?", (started,))
+
+    def set_snapshot_applied(self, key: str) -> None:
+        """Record that this replica has started from the snapshot ``key``."""
+        with self.db.write() as tx:
+            tx.execute("UPDATE dsqlite_state SET snapshot_applied = ?", (key,))
 
     def objects_since_snapshot(self) -> int:
         """How many change objects this replica has pushed or pulled since it last uploaded a snapshot, in any process."""

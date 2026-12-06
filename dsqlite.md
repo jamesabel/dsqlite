@@ -4,7 +4,8 @@ Row-level last-write-wins sync of a local SQLite database through an S3 bucket, 
 library on top of [msqlite](https://github.com/jamesabel/msqlite) and
 [awsimple](https://github.com/jamesabel/awsimple). No service runs anywhere.
 
-Write history is kept to enable state restoration for a given primary key.
+Write history is kept in each local database to enable state restoration for a given primary key. The bucket keeps
+change objects only until a snapshot includes them and they are old enough that no peer still needs them.
 
 # Scope
 

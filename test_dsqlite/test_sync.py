@@ -21,6 +21,7 @@ from dsqlite import (
     LocalSchemaVersionError,
     NewerSchemaError,
     ReplicaIdConflictError,
+    RetiredError,
     SchemaMismatchError,
     Stamp,
     Stored,
@@ -32,7 +33,7 @@ from dsqlite import (
     Usage,
     start_over,
 )
-from dsqlite._bucket import Bucket, load
+from dsqlite._bucket import Bucket, dump, load
 
 from .helpers import FAST, client_error, execute, make_database, offline_error, rows, trigger_tables, wait_for
 
@@ -319,7 +320,7 @@ def test_a_change_that_needs_another_replicas_change_is_applied_after_it_in_the_
     b.execute("INSERT INTO child VALUES ('k', 'p')")  # needs what a wrote
     b.sync.sync()
     # Whichever of the two c pulls first, it ends with both: if the child comes first, it is tried again after the parent.
-    monkeypatch.setattr(Bucket, "replicas", lambda self: [b.sync.replica, a.sync.replica])  # the child's first
+    monkeypatch.setattr(Bucket, "members", lambda self: ([b.sync.replica, a.sync.replica], set()))  # the child's first
     result = c.sync.sync()
     assert (result.applied, result.held) == (2, [])
     assert rows(c.db, "child", "id") == [("k", "p")]
@@ -414,7 +415,7 @@ def test_a_new_replica_starts_from_a_snapshot(tmp_path: Path, bucket: str) -> No
     assert len(read) == 1  # only the change object written after the snapshot was read
 
     replay = Replica(tmp_path, bucket, "replay")  # the same state as replaying every change
-    replay.sync._bucket.latest_snapshot = lambda: None  # type: ignore[method-assign]
+    replay.sync._bucket.newest_snapshot = lambda: None  # type: ignore[method-assign]
     replay.sync.sync()
     assert replay.rows() == c.rows()
 
@@ -558,11 +559,12 @@ def test_usage_counts_the_requests_and_bytes_of_a_sync(tmp_path: Path, bucket: s
     assert pushed.tier2_requests >= pushed.uploads  # each write is checked
     b.sync.sync()
     pulled = b.sync.usage
-    assert (pulled.uploads, pulled.uploaded_bytes, pulled.downloads) == (0, 0, 2)  # the schema and the change object
+    registration = len(S3Access(bucket).read_bytes(f"db/replicas/{b.sync.replica}.json.gz"))
+    assert (pulled.uploads, pulled.uploaded_bytes, pulled.downloads) == (1, registration, 2)  # its registration; the schema and the change object
     assert pulled.downloaded_bytes == sum(len(S3Access(bucket).read_bytes(key)) for key in keys(bucket, "schemas") + keys(bucket, "changes"))
     assert a.sync.usage == pushed  # each Sync counts its own
     both = pushed + pulled
-    assert (both.uploads, both.downloads, both.tier1_requests) == (3, 3, pushed.tier1_requests + pulled.tier1_requests)
+    assert (both.uploads, both.downloads, both.tier1_requests) == (4, 3, pushed.tier1_requests + pulled.tier1_requests)
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
@@ -575,11 +577,11 @@ def test_stored_is_the_number_and_size_of_the_objects_of_the_database_from_every
     b.sync.sync()
     a.sync.snapshot()
     S3Access(bucket).write_bytes(b"not of this database", "another/changes/x")
-    names = [key for kind in ("schemas", "replicas", "changes", "snapshots") for key in keys(bucket, kind)]
-    assert len(names) == 6  # the schema, two registrations, two change objects and a snapshot
+    names = [key for kind in ("schemas", "replicas", "changes", "snapshots", "snapshot-parts") for key in keys(bucket, kind)]
+    assert len(names) == 7  # the schema, two registrations, two change objects, and a snapshot with its one part
     listings = a.sync.usage.tier1_requests
     stored = a.sync.stored()
-    assert stored == b.sync.stored() == Stored(objects=6, size=sum(len(S3Access(bucket).read_bytes(key)) for key in names))
+    assert stored == b.sync.stored() == Stored(objects=7, size=sum(len(S3Access(bucket).read_bytes(key)) for key in names))
     assert a.sync.usage.tier1_requests == listings + 1  # asking is a request, and is counted
 
 
@@ -1300,3 +1302,302 @@ def test_a_snapshot_of_a_replica_that_has_pushed_nothing_does_not_make_it_a_peer
     assert c.sync.sync().applied == 1  # c starts from b's snapshot
     assert b.sync.replica not in c.sync._local.peer_positions()
     assert c.sync.check().ok and b.sync.check().ok
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_snapshot_is_written_and_read_in_parts(tmp_path: Path, bucket: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("dsqlite._bucket.SNAPSHOT_PART_BYTES", 400)
+    schema = (SCHEMA, "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+    a = Replica(tmp_path, bucket, "a", *schema, tables=("files", "notes"))
+    for number in range(20):  # the tables in turn, so that the parts have rows of both
+        a.execute(f"INSERT INTO files VALUES ('k{number:02d}', {number}, 'a note that makes the row longer')", f"INSERT INTO notes VALUES ({number}, 'body {number}')")
+    a.execute("DELETE FROM files WHERE path = 'k03'")
+    key = a.sync.snapshot()
+    parts = keys(bucket, "snapshot-parts")
+    assert len(parts) > 4
+    assert load(S3Access(bucket).read_bytes(key))["parts"] == len(parts)  # the snapshot's own object has no rows
+    changes = [change for part in parts for change in load(S3Access(bucket).read_bytes(part))["changes"]]
+    assert len(changes) == 40  # every row once, the deleted one as a delete
+    b = Replica(tmp_path, bucket, "b", *schema, tables=("files", "notes"))
+    read: list[str] = []
+    original = Bucket.get_changes
+    b.sync._bucket.get_changes = lambda key: read.append(key) or original(b.sync._bucket, key)  # type: ignore[method-assign,func-returns-value]
+    assert b.sync.sync().applied == 40
+    assert not read  # all of it came from the snapshot
+    assert b.rows() == a.rows() and len(b.rows()) == 19
+    assert rows(b.db, "notes", "id") == rows(a.db, "notes", "id")
+    assert a.sync.check().ok and b.sync.check().ok
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_parts_of_old_snapshots_and_of_an_upload_that_did_not_finish_are_deleted(tmp_path: Path, bucket: str) -> None:
+    a = Replica(tmp_path, bucket, "a")
+    a.execute("INSERT INTO files VALUES ('x', 1, NULL)")
+    S3Access(bucket).write_bytes(b"left by an upload that did not finish", "db/snapshot-parts/00000000000000000001-other/000000.json.gz")
+    made = [a.sync.snapshot() for _number in range(3)]
+    assert keys(bucket, "snapshots") == made[1:]
+    stems = [key.removeprefix("db/snapshots/").removesuffix(".json.gz") for key in made[1:]]
+    assert keys(bucket, "snapshot-parts") == [f"db/snapshot-parts/{stem}/000000.json.gz" for stem in stems]
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_snapshot_written_as_one_object_by_an_earlier_dsqlite_is_read(tmp_path: Path, bucket: str) -> None:
+    a = Replica(tmp_path, bucket, "a")
+    a.execute("INSERT INTO files VALUES ('x', 1, NULL)")
+    a.sync.sync()
+    (change_key,) = keys(bucket, "changes")
+    payload = load(S3Access(bucket).read_bytes(change_key))
+    snapshot = {"format": 1, "kind": "snapshot", "replica": a.sync.replica, "changes": payload["changes"], "positions": {a.sync.replica: payload["last_seq"]}}
+    S3Access(bucket).write_bytes(dump(snapshot), f"db/snapshots/{time.time_ns():020d}-{a.sync.replica}.json.gz")
+    b = Replica(tmp_path, bucket, "b")
+    original = Bucket.get_changes
+    read: list[str] = []
+    b.sync._bucket.get_changes = lambda key: read.append(key) or original(b.sync._bucket, key)  # type: ignore[method-assign,func-returns-value]
+    b.sync.sync()
+    assert b.rows() == [("x", 1, None)] and not read
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_snapshot_deletes_the_change_objects_it_includes_that_are_old_enough(tmp_path: Path, bucket: str) -> None:
+    a, b = Replica(tmp_path, bucket, "a", keep_changes_s=0), Replica(tmp_path, bucket, "b", keep_changes_s=0)
+    a.execute("INSERT INTO files VALUES ('x', 1, NULL)", "INSERT INTO files VALUES ('gone', 1, NULL)")
+    a.sync.sync()
+    b.sync.sync()
+    b.execute("UPDATE files SET size = 2 WHERE path = 'x'", "DELETE FROM files WHERE path = 'gone'")
+    b.sync.sync()
+    a.sync.sync()
+    assert len(keys(bucket, "changes")) == 2
+    a.sync.snapshot()
+    assert keys(bucket, "changes") == []
+    assert len(keys(bucket, "replicas")) == 2  # registrations stay
+
+    c = Replica(tmp_path, bucket, "c", keep_changes_s=0)
+    c.sync.sync()
+    assert c.rows() == a.rows() == b.rows() == [("x", 2, None)]
+    for replica in (a, b, c):  # what is deleted is not missing
+        result = replica.sync.check()
+        assert result.ok, [str(issue) for issue in result.issues]
+    a.execute("INSERT INTO files VALUES ('after', 3, NULL)")  # and syncing carries on
+    a.sync.sync()
+    b.sync.sync()
+    c.sync.sync()
+    assert c.rows() == b.rows() == [("after", 3, None), ("x", 2, None)]
+    assert [change.row and change.row["size"] for change in b.sync.history("files", "x", full=True)] == [1, 2]  # b's own history is whole
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+@pytest.mark.parametrize("keep_changes_s", [None, 3600.0])
+def test_change_objects_stay_if_none_are_deleted_or_they_are_not_old_enough(tmp_path: Path, bucket: str, keep_changes_s: float | None) -> None:
+    a = Replica(tmp_path, bucket, "a", keep_changes_s=keep_changes_s)
+    a.execute("INSERT INTO files VALUES ('x', 1, NULL)")
+    a.sync.sync()
+    a.sync.snapshot()
+    assert len(keys(bucket, "changes")) == 1
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_change_object_that_a_snapshot_in_the_bucket_does_not_include_stays(tmp_path: Path, bucket: str) -> None:
+    a, b = Replica(tmp_path, bucket, "a", keep_changes_s=0), Replica(tmp_path, bucket, "b", keep_changes_s=0)
+    b.sync.sync()  # b is not new to the bucket
+    a.execute("INSERT INTO files VALUES ('x', 1, NULL)")
+    a.sync.sync()
+    a.sync.snapshot()
+    a.execute("INSERT INTO files VALUES ('y', 2, NULL)")
+    a.sync.sync()
+    (later,) = keys(bucket, "changes")
+    b.sync.snapshot()  # b starts from a's snapshot, and has not pulled what a wrote after it
+    assert b.rows() == [("x", 1, None)]
+    assert keys(bucket, "changes") == [later]  # so b's snapshot does not include it
+    a.sync.snapshot()  # a's does, but b's is still there for a replica to start from
+    assert keys(bucket, "changes") == [later]
+    b.sync.sync()
+    assert b.rows() == a.rows()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_replica_that_was_away_for_long_starts_from_the_newest_snapshot_again(tmp_path: Path, bucket: str) -> None:
+    a, b = Replica(tmp_path, bucket, "a", keep_changes_s=0.5), Replica(tmp_path, bucket, "b", keep_changes_s=0.5)
+    a.execute("INSERT INTO files VALUES ('x', 1, NULL)", "INSERT INTO files VALUES ('gone', 1, NULL)")
+    a.sync.sync()
+    b.sync.sync()
+    b.execute("INSERT INTO files VALUES ('mine', 5, NULL)")  # written while away, and not pushed
+    a.execute("UPDATE files SET size = 2 WHERE path = 'x'", "DELETE FROM files WHERE path = 'gone'")
+    a.sync.sync()
+    a.execute("INSERT INTO files VALUES ('y', 3, NULL)")
+    a.sync.sync()
+    assert b.sync.sync().applied == 3  # not away for long: from the change objects
+    assert len(b.sync.history("files", "x")) == 2
+    a.execute("UPDATE files SET size = 4 WHERE path = 'x'")
+    a.sync.sync()
+    a.execute("DELETE FROM files WHERE path = 'y'")
+    a.sync.sync()
+    time.sleep(0.6)
+    a.sync.sync()  # a pulls b's row, so that its snapshot includes everything
+    a.sync.snapshot()
+    assert keys(bucket, "changes") == []  # with what b has not applied
+
+    original = Bucket.get_changes
+    read: list[str] = []
+    b.sync._bucket.get_changes = lambda key: read.append(key) or original(b.sync._bucket, key)  # type: ignore[method-assign,func-returns-value]
+    b.sync.sync()
+    assert not read
+    assert b.rows() == a.rows() == [("mine", 5, None), ("x", 4, None)]
+    assert b.sync._local.pulled()[1] == keys(bucket, "snapshots")[-1]
+    started: list[str] = []
+    read_snapshot = Bucket.read_snapshot
+    b.sync._bucket.read_snapshot = lambda key: started.append(key) or read_snapshot(b.sync._bucket, key)  # type: ignore[method-assign,func-returns-value]
+    time.sleep(0.6)
+    b.sync.sync()  # away for long again, but the newest snapshot is the one it started from
+    assert not started
+    result = b.sync.check()
+    assert result.ok, [str(issue) for issue in result.issues]
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_copied_database_is_detected_by_a_snapshot_when_the_change_objects_are_deleted(tmp_path: Path, bucket: str) -> None:
+    a = Replica(tmp_path, bucket, "a", keep_changes_s=0)
+    a.execute("INSERT INTO files VALUES ('x', 1, NULL)")
+    a.sync.sync()
+    a.db.close()
+    shutil.copy(tmp_path / "a.sqlite", tmp_path / "copy.sqlite")
+    copy_db = make_database(tmp_path, name="copy")  # opens the copy
+    copy = Sync(copy_db, bucket, "db", ["files"], poll_s=60.0, keep_changes_s=0)
+    for size in (2, 3):
+        a.execute(f"UPDATE files SET size = {size}")
+        a.sync.sync()
+    a.sync.snapshot()
+    assert keys(bucket, "changes") == []  # so the copy's push meets no object of a's
+    execute(copy_db, "UPDATE files SET size = 9")
+    with pytest.raises(ReplicaIdConflictError):
+        copy.sync()
+    copy.new_replica_id()
+    copy.sync()
+    a.sync.sync()
+    assert a.rows() == rows(copy_db) == [("x", 9, None)]
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_keep_changes_s_must_not_be_negative(tmp_path: Path, bucket: str) -> None:
+    with pytest.raises(ValueError, match="keep_changes_s"):
+        Replica(tmp_path, bucket, "a", keep_changes_s=-1)
+
+
+def tombstones(replica: Replica) -> int:
+    """How many deleted rows a replica remembers."""
+    with replica.db.read() as tx:
+        return int(tx.execute("SELECT COUNT(*) FROM dsqlite_row WHERE deleted = 1").fetchone()[0])
+
+
+def delete_that_all_apply(tmp_path: Path, bucket: str) -> tuple[Replica, Replica]:
+    """Two replicas that forget deletes at once (keep_changes_s=0), with a row x and a row that a has deleted and b has not applied yet."""
+    a, b = Replica(tmp_path, bucket, "a", keep_changes_s=0), Replica(tmp_path, bucket, "b", keep_changes_s=0)
+    a.execute("INSERT INTO files VALUES ('x', 1, NULL)", "INSERT INTO files VALUES ('gone', 1, NULL)")
+    a.sync.sync()
+    b.sync.sync()
+    a.execute("DELETE FROM files WHERE path = 'gone'")
+    return a, b
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_delete_is_forgotten_once_every_replica_has_applied_it(tmp_path: Path, bucket: str) -> None:
+    a, b = delete_that_all_apply(tmp_path, bucket)
+    a.sync.sync()
+    assert tombstones(a) == 1  # b has not applied it
+    b.sync.sync()
+    assert tombstones(a) == tombstones(b) == 1  # and a does not know yet that b has
+    a.sync.sync()
+    b.sync.sync()
+    assert tombstones(a) == tombstones(b) == 0
+    assert [change.op for change in a.sync.history("files", "gone")] == ["put", "delete"]  # the history has it still
+    assert a.rows() == b.rows() == [("x", 1, None)]
+    for replica in (a, b):
+        result = replica.sync.check()
+        assert result.ok, [str(issue) for issue in result.issues]
+    a.sync.snapshot()
+    (part,) = keys(bucket, "snapshot-parts")[-1:]
+    assert [change["k"] for change in load(S3Access(bucket).read_bytes(part))["changes"]] == [a.sync._local.key("files", "x")]  # no deleted row
+    c = Replica(tmp_path, bucket, "c", keep_changes_s=0)
+    c.sync.sync()
+    assert c.rows() == [("x", 1, None)] and tombstones(c) == 0
+    assert len(keys(bucket, "acks")) == 3  # the newest of each replica
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_delete_is_remembered_while_a_replica_has_not_applied_it_until_that_replica_is_retired(tmp_path: Path, bucket: str) -> None:
+    away = Replica(tmp_path, bucket, "away", keep_changes_s=0)
+    away.sync.sync()  # a replica from then on, although it has written nothing
+    a, b = delete_that_all_apply(tmp_path, bucket)
+    for _round in range(3):
+        a.sync.sync()
+        b.sync.sync()
+    assert tombstones(a) == tombstones(b) == 1
+    peers = {peer.replica: peer for peer in a.sync.peers()}
+    assert set(peers) == {a.sync.replica, b.sync.replica, away.sync.replica}
+    assert not any(peer.retired for peer in peers.values()) and all(peer.acked is not None for peer in peers.values())
+    assert peers[away.sync.replica].acked < peers[a.sync.replica].acked  # type: ignore[operator]
+
+    b.sync.retire(away.sync.replica)
+    a.sync.retire(away.sync.replica)  # again does no harm
+    assert [peer.retired for peer in a.sync.peers()] == [peer.replica == away.sync.replica for peer in a.sync.peers()]
+    a.sync.sync()
+    b.sync.sync()
+    assert tombstones(a) == tombstones(b) == 0
+    with pytest.raises(RetiredError):
+        away.sync.sync()
+    with pytest.raises(RetiredError):
+        away.sync.snapshot()
+    start_over(away.db)  # as a new replica it syncs again
+    again = away.new_sync(keep_changes_s=0)
+    again.sync()
+    assert away.rows() == a.rows() == [("x", 1, None)]
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_row_of_a_new_database_that_the_others_have_forgotten_is_added_as_a_new_write(tmp_path: Path, bucket: str) -> None:
+    a, b = delete_that_all_apply(tmp_path, bucket)
+    for _round in range(2):
+        a.sync.sync()
+        b.sync.sync()
+    assert tombstones(a) == 0 and tombstones(b) == 0
+    b.execute("INSERT INTO files VALUES ('held', 1, NULL)", "DELETE FROM files WHERE path = 'held'")
+    b.sync.sync()  # a delete that is remembered: a has only now applied it
+    a.sync.sync()
+    assert tombstones(a) == 1
+    a.sync.snapshot()  # the bucket has the rows as they are now, and no change object any more
+    assert keys(bucket, "changes") == []
+
+    # A database with rows from before it syncs: one that the bucket has, one that it remembers as deleted, one that it has forgotten, and one of its own.
+    found = [
+        "INSERT INTO files VALUES ('x', 9, 'old')",
+        "INSERT INTO files VALUES ('held', 9, 'old')",
+        "INSERT INTO files VALUES ('gone', 9, 'old')",
+        "INSERT INTO files VALUES ('own', 9, 'old')",
+    ]
+    new = Replica(tmp_path, bucket, "new", SCHEMA, *found, keep_changes_s=0)
+    assert all(change.stamp.wall_ms == 0 for path in ("x", "held", "gone", "own") for change in new.sync.history("files", path))
+    new.sync.sync()
+    a.sync.sync()
+    b.sync.sync()
+    expected = [("gone", 9, "old"), ("own", 9, "old"), ("x", 1, None)]  # the bucket's state wins where it has one
+    assert new.rows() == a.rows() == b.rows() == expected
+    for path in ("gone", "own"):
+        first, last = new.sync.history("files", path)
+        assert first.stamp.wall_ms == 0 and last.stamp.wall_ms > 0 and last.row == first.row  # written again, now
+    for replica in (a, b, new):
+        result = replica.sync.check()
+        assert result.ok, [str(issue) for issue in result.issues]
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_no_acks_are_written_and_no_delete_is_forgotten_before_they_are_due(tmp_path: Path, bucket: str) -> None:
+    a, b = Replica(tmp_path, bucket, "a"), Replica(tmp_path, bucket, "b", keep_changes_s=None)
+    a.execute("INSERT INTO files VALUES ('gone', 1, NULL)")
+    a.sync.sync()
+    b.sync.sync()
+    a.execute("DELETE FROM files WHERE path = 'gone'")
+    for _round in range(3):
+        a.sync.sync()
+        b.sync.sync()
+    assert keys(bucket, "acks") == []  # a's first is due a day after its first sync, and b writes none
+    assert tombstones(a) == tombstones(b) == 1
+    assert len(keys(bucket, "replicas")) == 2  # b is registered, although it has written nothing

@@ -12,15 +12,18 @@ from awsimple import Pub, Sub
 from botocore.exceptions import BotoCoreError, ClientError
 from msqlite import Database
 
-from ._bucket import Bucket, wire_text
+from ._bucket import Bucket, ReplicaIdConflictError, wire_text
 from ._local import START_OVER, Local, LocalCheck
 from ._types import (
     Change,
     CheckIssue,
     CheckResult,
     DifferentSchemaError,
+    DSQLiteError,
     GlobalSchema,
     NewerSchemaError,
+    Peer,
+    RetiredError,
     Stamp,
     Stored,
     SyncEvent,
@@ -43,6 +46,9 @@ _TRANSIENT_CODES = frozenset({"ExpiredToken", "ExpiredTokenException", "RequestE
 # then after twice as long each time, and no more once the wait would be longer than the second number.
 _HELLO_FIRST_S = 0.25
 _HELLO_LAST_S = 60.0
+
+KEEP_CHANGES_S = 30 * 24 * 60 * 60.0  # the default of Sync's keep_changes_s: 30 days
+ACKS_PER_KEEP = 30  # a replica writes what it has applied to the bucket this many times in keep_changes_s at most: once a day
 
 
 def _is_transient(error: ClientError) -> bool:
@@ -96,6 +102,13 @@ class Sync:
     :param local_poll_s: seconds between background checks of the local database for changes to push
     :param snapshot_every: upload a snapshot after about this many change objects have been pushed or pulled (0 for
         never), unless another replica has uploaded one in the meantime: one replica's snapshot serves them all
+    :param keep_changes_s: the seconds that a change object stays in the bucket at least. One that is older, and
+        that every snapshot in the bucket includes, is deleted when a snapshot is uploaded; a replica that has not
+        pulled for half as long starts from the newest snapshot again, so it may be away for any time. It is also
+        how long a replica remembers at least that a row was deleted: after that it forgets, once every replica
+        that is not retired (retire()) has applied the delete. None deletes and forgets none, which keeps every
+        write since the last schema change in the bucket (history(full=True)). It must be the same on every
+        replica: one that deletes none does not expect the others to.
     :param on_sync: called with a SyncEvent after each sync of the background thread that reached the bucket, whether
         it found a change or not (e.g. to keep a log). It is called on the background thread, so it should be quick;
         an exception it raises ends the thread like any other fault. Calls of sync() are not reported: they return
@@ -118,6 +131,7 @@ class Sync:
         notifications: bool = True,
         local_poll_s: float = 1.0,
         snapshot_every: int = 1000,
+        keep_changes_s: float | None = KEEP_CHANGES_S,
         on_sync: Callable[[SyncEvent], None] | None = None,
         profile_name: str | None = None,
         aws_access_key_id: str | None = None,
@@ -135,6 +149,9 @@ class Sync:
         self.poll_s = poll_s
         self._local_poll_s = local_poll_s
         self._snapshot_every = snapshot_every
+        if keep_changes_s is not None and keep_changes_s < 0:
+            raise ValueError(f"keep_changes_s must be 0 or greater, or None, got {keep_changes_s!r}")
+        self._keep_changes_s = keep_changes_s
         self._on_sync = on_sync
         self._lock = threading.Lock()  # one sync cycle at a time
         self._worker: _Worker | None = None
@@ -178,19 +195,117 @@ class Sync:
         with self._lock:
             try:
                 self._check_schema()
-                self._push(result)
-                self._pull(result)
-                if self._snapshot_every and self._local.objects_since_snapshot() >= self._snapshot_due():
+                complete, registered, retired = self._cycle(result)
+                if self._snapshot_every and "snapshot" not in result.held and self._local.objects_since_snapshot() >= self._snapshot_due():
                     self._due_snapshot()
+                if complete and self._keep_changes_s is not None:
+                    self._ack(registered, retired)
             except ClientError as e:
                 if not _is_missing(e):
                     raise
-                # An object that was listed is gone. Objects are only deleted from under a replica by a schema
-                # change made meanwhile (Sync.change_schema() of another replica): if that is it, say so.
+                # An object that was listed is gone. What a replica is about to read is only deleted from under it
+                # by a schema change made meanwhile (Sync.change_schema() of another replica): if that is it, say so.
                 self._check_schema()  # raises SchemaMismatchError if the bucket has a newer version now
                 raise
             self._held = tuple(result.held)
         return result
+
+    def _cycle(self, result: SyncResult) -> tuple[bool, list[str], set[str]]:
+        """
+        Push and pull once. Returns whether the pull left nothing behind, and the replicas that are registered and
+        those that are retired.
+
+        A replica that is new to the bucket pulls before it pushes for the first time, and pushes nothing until
+        that pull is complete: only then does it know which of its rows the bucket has (see Local.reconcile()).
+        That matters once a replica may have forgotten a delete, which none has while none has written an ack.
+        """
+        registered, retired = self._join()
+        started = time.time()
+        new = self._local.pulled()[0] is None
+        if not new:
+            self._push(result)
+        complete = self._pull(result, registered, seen=new)
+        if complete and new:
+            clocks = [ack.clock for ack in self._bucket.acks().values()]
+            self._local.reconcile(max(clocks, default=None), started)
+            self._push(result)
+        elif complete:
+            self._local.set_pulled(started)  # everything that was in the bucket then is applied here
+        elif new and not self._bucket.acks():
+            self._push(result)  # no replica has forgotten a delete yet, and none does before this one has applied it
+        return complete, registered, retired
+
+    def _join(self) -> tuple[list[str], set[str]]:
+        """
+        The replicas that are registered in the bucket and those that are retired, with this one registered: a
+        replica is one from its first sync, also if it only reads, so that the others know to wait for it before
+        they forget a delete. Raises RetiredError if this replica is retired.
+        """
+        registered, retired = self._bucket.members()
+        if self.replica in retired:
+            raise RetiredError(f"this replica ({self.replica}) is retired: the others may have forgotten deletes that it has not applied. To sync again, start over (dsqlite.start_over())")
+        if not self._local.flag("registered"):
+            self._bucket.register(self.replica)
+            self._local.set_flag("registered")
+            if self.replica not in registered:
+                registered = [*registered, self.replica]
+        return registered, retired
+
+    def _ack(self, registered: list[str], retired: set[str]) -> None:
+        """
+        After a sync that left nothing behind, at most ACKS_PER_KEEP times in keep_changes_s: forget the deletes that
+        every replica has applied, and write to the bucket what this one has applied, for the others to do so.
+
+        A delete must be remembered while a write of its row with a lesser stamp can still arrive, which would
+        otherwise bring the row back here and not where the delete is remembered. This replica held the deletes
+        of its history up to its last ack (``seq``). None can arrive any more once every replica that is not
+        retired has written an ack that has all the positions of that one, so it has applied those deletes, and
+        this replica has every change that such a replica had pushed by then: an ack is only written with nothing
+        to push, and what a replica writes after it has applied a delete has a greater stamp. A replica that is new
+        to the bucket gives what it has a new stamp (Local.reconcile()), and a retired one does not sync.
+        """
+        assert self._keep_changes_s is not None
+        now = time.time()
+        acked_at = self._local.acked_at()
+        if acked_at is None and self._keep_changes_s:  # the first is due after an interval too, not at once
+            self._local.set_acked(now)
+            return
+        if acked_at is not None and now - acked_at < self._keep_changes_s / ACKS_PER_KEEP:
+            return
+        applied = self._local.applied()
+        if applied.unpushed:  # written during this sync: next time
+            return
+        acks = self._bucket.acks()
+        mine = acks.get(self.replica)
+        if mine is not None:
+            others = {replica: acks.get(replica) for replica in registered if replica != self.replica and replica not in retired}
+            if all(
+                ack is not None and all(ack.positions.get(peer, 0) >= seq for peer, seq in mine.positions.items()) and applied.positions.get(replica, 0) >= ack.positions.get(replica, 0)
+                for replica, ack in others.items()
+            ):
+                self._local.drop_tombstones(mine.seq, int((now - self._keep_changes_s) * 1000))
+        if mine is None or mine.positions != applied.positions:
+            self._bucket.put_ack(self.replica, applied.positions, applied.clock, applied.seq)
+        self._local.set_acked(now)
+
+    def retire(self, replica: str) -> None:
+        """
+        Retire a replica: one that will not sync again, e.g. a computer that is gone. The others then no longer
+        wait for it before they forget deletes (see ``keep_changes_s``); what it has pushed stays. If it does sync
+        again it raises RetiredError, and its application starts over (start_over()) to sync as a new replica,
+        whose rows that the others do not have are added to them, also rows they had deleted. peers() tells which
+        replicas there are, and when each last wrote what it has applied. It asks S3.
+        """
+        self._bucket.retire(replica, self.replica)
+
+    def peers(self) -> list[Peer]:
+        """
+        The replicas of the database that the bucket knows, this one included (see Peer). It asks S3 (a listing or
+        two, and a read per replica), so it raises if the bucket cannot be reached.
+        """
+        registered, retired = self._bucket.members()
+        acks = self._bucket.acks()
+        return [Peer(replica, replica in retired, acks[replica].at if replica in acks else None) for replica in registered]
 
     def _check_schema(self, change: bool = False) -> None:
         """
@@ -290,29 +405,57 @@ class Sync:
             if self._worker is not None:
                 self._worker.publish(key)
 
-    def _pull(self, result: SyncResult) -> None:
-        """Apply the other replicas' change objects that have not been applied here, after the newest snapshot on the first pull."""
-        if not self._local.flag("bootstrapped"):
-            snapshot = self._bucket.latest_snapshot()
-            if snapshot is not None:
-                changes, positions = snapshot
-                positions.pop(self.replica, None)
-                if not self._apply(changes, positions, result, "snapshot", objects=0):
-                    result.held.append("snapshot")
-                    return
-            self._local.set_flag("bootstrapped")
+    def _pull(self, result: SyncResult, registered: list[str], seen: bool = False) -> bool:
+        """
+        Apply the change objects of the other replicas (``registered``) that have not been applied here, after the
+        newest snapshot if this replica is to start from one. Returns False if something is left behind (held).
+        ``seen``: see Local.apply().
+        """
+        if not self._from_snapshot(result, seen):
+            return False
         # A peer whose next object can not be applied yet is tried again after the others, for as long as that gets
         # anywhere: what one replica wrote can need what another wrote (a row that a constraint refers to).
-        waiting = [peer for peer in self._bucket.replicas() if peer != self.replica]
+        waiting = [peer for peer in registered if peer != self.replica]
         while waiting:
-            pulled = [self._pull_peer(peer, result) for peer in waiting]
+            pulled = [self._pull_peer(peer, result, seen) for peer in waiting]
             held = [peer for peer, (_objects, complete) in zip(waiting, pulled, strict=True) if not complete]
-            if not held or not any(objects for objects, _complete in pulled):
+            if held and not any(objects for objects, _complete in pulled):
                 result.held.extend(held)
-                return
+                return False
             waiting = held
+        return True
 
-    def _pull_peer(self, peer: str, result: SyncResult) -> tuple[int, bool]:
+    def _from_snapshot(self, result: SyncResult, seen: bool = False) -> bool:
+        """
+        Apply the newest snapshot, if this replica is to start from one: it has never pulled everything, or not for
+        half of keep_changes_s, so that change objects it has not applied may have been deleted (Bucket.collect()).
+        The snapshot has what they had, and everything after it is in the bucket. A snapshot that this replica has
+        started from before is not read again. Returns False if the snapshot is held (see _apply()).
+
+        It is applied a part at a time, each in a transaction, and its positions after the last: a start that does
+        not finish is made again from the first part, which does no harm.
+        """
+        pulled_at, applied = self._local.pulled()
+        if pulled_at is not None and (self._keep_changes_s is None or time.time() - pulled_at <= self._keep_changes_s / 2):
+            return True
+        key = self._bucket.newest_snapshot()
+        if key is None or key == applied:
+            return True
+        positions, parts = self._bucket.read_snapshot(key)
+        if positions.pop(self.replica, 0) > self._local.pushed_seq():
+            # The change objects that would have shown it (see Bucket.put_changes()) may be deleted by now.
+            raise ReplicaIdConflictError(
+                f"the snapshot {key} in the bucket has changes of this replica id that this database has not pushed: two databases are using one replica id (Sync.new_replica_id())"
+            )
+        for part in parts:
+            if not self._apply(part, {}, result, "snapshot", objects=0, seen=seen):
+                result.held.append("snapshot")
+                return False
+        self._apply([], positions, result, "snapshot", objects=0)
+        self._local.set_snapshot_applied(key)
+        return True
+
+    def _pull_peer(self, peer: str, result: SyncResult, seen: bool = False) -> tuple[int, bool]:
         """
         Apply a peer's change objects that have not been applied here, in order. Returns how many were applied, and
         False if one is held: nothing after it may be applied, so the rest wait with it.
@@ -320,12 +463,12 @@ class Sync:
         applied = 0
         for key in self._bucket.changes_after(peer, self._local.peer_positions().get(peer, 0)):
             changes, last_seq = self._bucket.get_changes(key)
-            if not self._apply(changes, {peer: last_seq}, result, peer, objects=1):
+            if not self._apply(changes, {peer: last_seq}, result, peer, objects=1, seen=seen):
                 return applied, False
             applied += 1
         return applied, True
 
-    def _apply(self, changes: list[Change], positions: dict[str, int], result: SyncResult, source: str, objects: int) -> bool:
+    def _apply(self, changes: list[Change], positions: dict[str, int], result: SyncResult, source: str, objects: int, seen: bool = False) -> bool:
         """
         Apply the changes of one object from ``source`` (a peer's replica id, or "snapshot"), which counts as
         ``objects`` change objects towards the next snapshot. Returns False if they are held because writing them
@@ -336,7 +479,7 @@ class Sync:
         another replica, or the application has made room for it.
         """
         try:
-            applied, superseded = self._local.apply(changes, positions, objects)
+            applied, superseded = self._local.apply(changes, positions, objects, seen)
         except sqlite3.IntegrityError as e:
             log.warning(f"changes from {source} wait, applying them violates a constraint of the local database: {e}")
             return False
@@ -348,21 +491,39 @@ class Sync:
 
     def snapshot(self) -> str:
         """
-        Upload a snapshot of the current state, which new replicas start from, and delete the snapshots but the
-        newest two. Returns its key. The local changes that are not in the bucket yet are pushed first.
+        Upload a snapshot of the current state, which new replicas start from, and delete what it replaces: the
+        snapshots but the newest two, and the change objects that are old enough (``keep_changes_s``). Returns its
+        key. The local changes that are not in the bucket yet are pushed first.
+
+        The rows are read from the database and uploaded in parts, so the database need not fit in memory.
         """
         with self._lock:
             self._check_schema()  # a snapshot of another schema would be what every new replica starts from
-            # A replica that starts from the snapshot takes its rows as synced: each must be in the bucket as a change too.
-            self._push(SyncResult())
+            # A replica that starts from the snapshot takes its rows as synced: each must be in the bucket as a change
+            # too. And the snapshot must have what the deleted change objects had, which a replica that was away
+            # for long has from the newest snapshot. A replica that is new to the bucket syncs first for both.
+            if self._local.pulled()[0] is None:
+                ready = self._cycle(SyncResult())[0]
+            else:
+                self._join()
+                self._push(SyncResult())
+                ready = self._from_snapshot(SyncResult())
+            if not ready:  # changes wait here that the snapshot would lack: the newest in the bucket is the one that serves
+                newest = self._bucket.newest_snapshot()
+                if newest is None:
+                    raise DSQLiteError("no snapshot was made: changes of other replicas wait to be applied here (SyncResult.held), which this replica's first snapshot needs")
+                return newest
             return self._snapshot()
 
     def _snapshot(self) -> str:
         """snapshot(), for a caller that holds the lock."""
-        changes, positions = self._local.snapshot()
-        key = self._bucket.put_snapshot(self.replica, changes, positions)
+        with self._local.snapshot() as (changes, positions):
+            key = self._bucket.put_snapshot(self.replica, changes, positions)
         self._local.snapshot_uploaded(key)
+        self._local.set_snapshot_applied(key)  # it is this replica's own state: nothing to start from
         self._bucket.delete_old_snapshots()  # this one has replaced them
+        if self._keep_changes_s is not None:
+            self._bucket.collect(self._keep_changes_s)
         return key
 
     def _snapshot_due(self) -> int:
@@ -466,14 +627,37 @@ class Sync:
                 else:
                     for change in found:
                         stamp = local.stamps.get((change.table, change.key))
-                        if change.table in self._local.tables and (stamp is None or stamp < change.stamp):
+                        # A row without a stamp is one whose delete this replica has forgotten (Local.drop_tombstones()).
+                        if change.table in self._local.tables and stamp is not None and stamp < change.stamp:
                             behind.append((change.table, change.key))
-        lost = [(change.table, change.key) for change in local.pushed if (change.table, change.key, change.stamp) not in there]
-        issues += _change_issues("bucket", "changes that this replica has pushed are not in the bucket", lost)
+        lost = [(change.table, change.key, change.stamp) for change in local.pushed if (change.table, change.key, change.stamp) not in there]
+        missing = sorted(local.remote - there)
+        if lost or missing:
+            # A change object that every snapshot includes is deleted in time (Bucket.collect()): a change is not
+            # missing if the newest snapshot has it, or a later one of its row. Nor if the snapshot does not have
+            # the row at all and it is not there here either (a delete that every replica has forgotten), or the
+            # row was written again since.
+            newest = self._bucket.newest_snapshot()
+            if newest is not None:
+                included = {(change.table, change.key): change.stamp for part in self._bucket.read_snapshot(newest)[1] for change in part}
+                latest: dict[tuple[str, str], Stamp] = {}  # the greatest stamp of each row in the change objects
+                for table, key, stamp in there:
+                    latest[table, key] = max(stamp, latest.get((table, key), stamp))
+
+                def gone(found: tuple[str, str, Stamp]) -> bool:
+                    """True if the change is one that the bucket no longer needs to have."""
+                    stamp = included.get(found[:2])
+                    if stamp is None:
+                        return found[:2] not in local.live or found[2] < latest.get(found[:2], found[2])
+                    return found[2] <= stamp
+
+                lost = [found for found in lost if not gone(found)]
+                missing = [found for found in missing if not gone(found)]
+        issues += _change_issues("bucket", "changes that this replica has pushed are not in the bucket", ((table, key) for table, key, _stamp in lost))
         issues += _change_issues(
             "bucket",
             "changes of other replicas in the local history are not in the bucket (or their replica has not pushed them yet)",
-            ((table, key) for table, key, _stamp in sorted(local.remote - there)),
+            ((table, key) for table, key, _stamp in missing),
         )
         issues += _change_issues("local", "the bucket has changes of this replica that the local history does not have (a database file restored from a backup, or copied)", unknown)
         issues += _change_issues("local", "changes of this replica are not in the local history as they are in the bucket", different)
@@ -487,7 +671,8 @@ class Sync:
         Every recorded write of one row, oldest first. ``pk`` is the key value, or a tuple for a composite key.
 
         The local history starts where this replica started (a replica started from a snapshot does not hold what
-        came before). ``full=True`` also reads every change object in the bucket, which is slow and costs requests.
+        came before). ``full=True`` also reads every change object in the bucket, which is slow and costs requests;
+        the bucket has those of the last ``keep_changes_s`` at least, and what no snapshot includes yet.
         """
         history = {change.stamp: change for change in self._local.history(table, pk)}
         if full:

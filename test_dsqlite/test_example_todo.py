@@ -20,10 +20,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from awsimple import BucketNotFound, S3Access, S3BucketAlreadyExistsNotOwnedByYou
+from awsimple import S3Access, S3BucketAlreadyExistsNotOwnedByYou
 from botocore.exceptions import ClientError
 
-from dsqlite import Stored, Sync, SyncStatus, Trigger, Usage
+from dsqlite import Stored, Sync, SyncEvent, SyncResult, SyncStatus, Trigger, Usage
 
 from .helpers import client_error, make_database, offline_error, wait_for
 
@@ -38,13 +38,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # no display is needed, a
 from PySide6.QtCore import QPoint, Qt  # noqa: E402
 from PySide6.QtGui import QColor, QIcon, QPalette  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QApplication, QCheckBox, QDialogButtonBox, QMessageBox, QPushButton  # noqa: E402
+from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QDialogButtonBox, QMessageBox, QPushButton  # noqa: E402
 
 _REPOSITORY = Path(__file__).parent.parent
 sys.path.insert(0, str(_REPOSITORY))  # the example is a package in the repository (example.todo), not an installed one
 
 from example.todo.app import make_icon, make_tray  # noqa: E402
-from example.todo.bucket import bucket_is_missing, create_bucket  # noqa: E402
+from example.todo.bucket import create_bucket  # noqa: E402
 from example.todo.constants import APPLICATION_AUTHOR, APPLICATION_NAME, DEFAULT_POLL_S, MAX_POLL_S, MIN_POLL_S  # noqa: E402
 from example.todo.dialogs import HistoryDialog, ItemDialog, PreferencesDialog  # noqa: E402
 from example.todo.instance import INSTANCE_NAME, SingleInstance  # noqa: E402
@@ -52,6 +52,7 @@ from example.todo.logs import log_uncaught_exception  # noqa: E402
 from example.todo.preferences import TodoPreferences, default_database_file, load_preferences  # noqa: E402
 from example.todo.status import status_text  # noqa: E402
 from example.todo.store import TodoStore  # noqa: E402
+from example.todo.sync_log import Entry, SyncLog  # noqa: E402
 from example.todo.times import ago, day_and_time, exact, now  # noqa: E402
 from example.todo.usage import STORAGE_PRICE, TIER1_REQUEST_PRICE, TIER2_REQUEST_PRICE, TRANSFER_OUT_PRICE, UsageRow, format_cost, usage_rows  # noqa: E402
 from example.todo.window import TodoWindow  # noqa: E402
@@ -170,29 +171,6 @@ def test_times_are_stored_as_utc_and_shown_in_words() -> None:
     assert day_and_time(midday - 86400) == "yesterday 12:00:00"
     assert day_and_time(datetime.fromtimestamp(midday, UTC).isoformat()) == "today 12:00:00"  # stored as UTC, shown as local
     assert exact(midday) == f"{datetime.now():%Y-%m-%d} 12:00:00"
-
-
-# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
-@pytest.mark.parametrize("unpushed_change", [False, True])
-def test_bucket_is_missing_recognizes_a_sync_that_found_no_bucket(tmp_path: Path, unpushed_change: bool) -> None:
-    # With nothing to push the sync first lists the bucket, otherwise it first writes to it: the two fail differently.
-    db = make_database(tmp_path, "CREATE TABLE item (id TEXT PRIMARY KEY)")
-    try:
-        sync = Sync(db, f"dsqlite-test-{uuid.uuid4().hex}", "list", ["item"], notifications=False)
-        if unpushed_change:
-            with db.write() as tx:
-                tx.execute("INSERT INTO item VALUES ('a')")
-        with pytest.raises((ClientError, BucketNotFound)) as raised:
-            sync.sync()
-    finally:
-        db.close()
-    assert bucket_is_missing(raised.value)
-
-
-# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
-def test_bucket_is_missing_is_false_for_other_failures() -> None:
-    assert not bucket_is_missing(_access_denied())
-    assert not bucket_is_missing(ZeroDivisionError())
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
@@ -318,9 +296,9 @@ def test_the_application_author_is_the_local_user() -> None:
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
-def test_the_poll_interval_is_a_preference_that_defaults_to_dsqlites_default(window: TodoWindow, preferences: TodoPreferences) -> None:
+def test_the_poll_interval_is_a_preference_with_the_applications_own_default(window: TodoWindow, preferences: TodoPreferences) -> None:
     assert preferences.poll_s == DEFAULT_POLL_S == 60
-    assert window._sync._poll_s == 60
+    assert window._sync.poll_s == 60
     dialog = PreferencesDialog(window, preferences)
     assert (dialog.poll_interval.value(), dialog.poll_unit.currentText(), dialog.poll_s()) == (60, "seconds", 60)
     dialog.poll_interval.setValue(1)  # below what can be entered
@@ -330,7 +308,7 @@ def test_the_poll_interval_is_a_preference_that_defaults_to_dsqlites_default(win
     assert preferences.poll_s == 300
     assert load_preferences(Path(preferences.config_dir)).poll_s == 300  # stored
     window._restart_session()
-    assert window._sync._poll_s == 300
+    assert window._sync.poll_s == 300
     wait_for(lambda: window._sync.failure is not None)  # the bucket still does not exist, which ends this session's syncing too
 
 
@@ -519,8 +497,8 @@ def test_the_selected_item_is_the_one_whose_box_is_checked(window: TodoWindow) -
     window._store.add("milk", "", "")
     window._store.add("eggs", "", "")
     window.refresh()
-    # The two were added in the same millisecond, and which is listed first is then not defined (see dsqlite's uuid7()),
-    # so they are named by where they are listed.
+    # The two were added in the same second: they are listed by their time, to the second, and then by their id, so
+    # they are named by where they are listed.
     first, second = window._items
     assert window.selected() is None
     assert _checked(window) == [False, False]
@@ -701,7 +679,7 @@ def test_the_sync_button_syncs_now_and_is_disabled_while_syncing_has_stopped(win
     wait_for(lambda: window.usage().tier1_requests > 0)
     other_db = make_database(Path(preferences.database_file).parent, name="other")
     TodoStore(other_db).add("from another computer", "", "")
-    Sync(other_db, preferences.bucket, preferences.list_name, ["todo"]).sync()
+    Sync(other_db, preferences.bucket, preferences.list_name, ["todo"], poll_s=60).sync()
     window._sync_button.click()
     wait_for(lambda: [item.title for item in window._store.items()] == ["from another computer"])
 
@@ -910,3 +888,132 @@ def test_clicking_the_boxes_and_rows_with_the_mouse_selects_and_clears_and_only_
     assert window._table.item(1, 1).foreground() == window._table.palette().brush(QPalette.ColorRole.HighlightedText)
     _click(window, application, 1, 0)
     assert window._table.item(1, 1).foreground().color() == QColor("gray")  # gray again once cleared
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_sync_log_keeps_only_the_syncs_that_moved_data_newest_first(tmp_path: Path) -> None:
+    sync_log = SyncLog(make_database(tmp_path))
+    sync_log.record(SyncEvent(100.0, "poll", SyncResult()))  # found no change
+    sync_log.record(SyncEvent(101.0, "poll", SyncResult(held=["a peer"])))  # nor did this one move any
+    assert sync_log.entries() == []
+    sync_log.record(SyncEvent(102.0, "local", SyncResult(pushed=2)))
+    sync_log.record(SyncEvent(103.0, "notification", SyncResult(applied=1, superseded=3)))
+    sync_log.record(SyncEvent(104.0, "manual", SyncResult(superseded=1)))
+    assert sync_log.entries() == [Entry(104.0, "manual", 0, 0, 1), Entry(103.0, "notification", 0, 1, 3), Entry(102.0, "local", 2, 0, 0)]
+    assert SyncLog(sync_log._db).entries() == sync_log.entries()  # it is in the database: the next run has it
+    assert Entry(103.0, "notification", 0, 1, 3).cells() == (day_and_time(103.0), "a change on another computer", "0", "1", "3")
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_sync_log_drops_its_oldest_entries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("example.todo.sync_log.KEEP", 3)
+    sync_log = SyncLog(make_database(tmp_path))
+    for number in range(5):
+        sync_log.record(SyncEvent(float(number), "local", SyncResult(pushed=number + 1)))
+    assert [entry.sent for entry in sync_log.entries()] == [5, 4, 3]
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_sync_log_tab_lists_the_syncs_that_sent_or_received_changes(window: TodoWindow, preferences: TodoPreferences, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    log_tab = window._log_tab
+    assert window._tabs.tabText(window._tabs.indexOf(log_tab)) == "Sync log"
+
+    def logged() -> list[list[str]]:
+        window.refresh()
+        return [row[1:] for row in log_tab.cells()]  # without the time
+
+    assert logged() == []  # the bucket of the window fixture does not exist: nothing has synced
+    window._store.add("milk", "", "")
+    monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text: QMessageBox.StandardButton.Yes)
+    window._failure_shown = False
+    window.refresh()  # creates the bucket and starts a new session, whose first sync sends the item
+    wait_for(lambda: logged() == [["at startup", "1", "0", "0"]])
+    assert log_tab.cells()[0][0].startswith("today ")
+    assert log_tab._table.item(0, 0).toolTip() == exact(window._session.log.entries()[0].synced)
+
+    other = TodoStore(make_database(tmp_path, name="other"))  # another computer adds two items
+    other.add("eggs", "", "")
+    other.add("bread", "", "")
+    Sync(other._db, preferences.bucket, preferences.list_name, ["todo"], poll_s=60).sync()
+    window.sync_now()
+    wait_for(lambda: len(logged()) == 2)
+    assert logged() == [["manual sync", "0", "2", "0"], ["at startup", "1", "0", "0"]]  # newest first
+    window.sync_now()  # a sync that finds no change
+    wait_for(lambda: window._sync.status.last_synced is not None and window._sync.status.last_synced > window._session.log.entries()[0].synced)
+    assert len(logged()) == 2  # is not listed
+    window._restart_session()  # as the next run of the application: the log is still there
+    assert len(logged()) == 2
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_widths_of_the_sync_log_columns_are_kept(window: TodoWindow, preferences: TodoPreferences) -> None:
+    table = window._log_tab._table
+    assert preferences.log_columns == ""
+    table.setColumnWidth(1, 201)
+    window.save_layout()
+    assert preferences.log_columns.startswith("6:")
+    table.setColumnWidth(1, 50)
+    window._restore_layout()
+    assert table.columnWidth(1) == 201
+    assert table.horizontalHeader().stretchLastSection()  # an empty last column takes the width that is left
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_sync_log_shows_its_headers_and_texts_in_full_unless_the_user_set_the_widths(window: TodoWindow, preferences: TodoPreferences, application: QApplication) -> None:
+    table = window._log_tab._table
+    window._session.log.record(SyncEvent(time.time(), "local", SyncResult(pushed=1)))
+    window.refresh()
+    window._tabs.setCurrentWidget(window._log_tab)
+    window.show()
+    application.processEvents()
+    header = table.horizontalHeader()
+    assert all(table.columnWidth(column) >= header.sectionSizeHint(column) for column in range(5))
+    assert table.columnWidth(1) >= table.fontMetrics().horizontalAdvance("a change on another computer")  # the longest reason
+    assert table.rowCount() == 1  # the row that was measured is gone
+    table.setColumnWidth(1, 61)
+    window.save_layout()
+    again = TodoWindow(preferences, QIcon())  # as the next run of the application
+    again._timer.stop()
+    try:
+        wait_for(lambda: again._sync.failure is not None)
+        again._tabs.setCurrentWidget(again._log_tab)
+        again.show()
+        application.processEvents()
+        assert again._log_tab._table.columnWidth(1) == 61  # the user's width is kept
+    finally:
+        again.close_session()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_new_poll_interval_is_given_to_the_running_sync_and_other_preferences_start_a_new_session(window: TodoWindow, preferences: TodoPreferences, monkeypatch: pytest.MonkeyPatch) -> None:
+    entered: dict[str, Any] = {}
+
+    def enter(dialog: PreferencesDialog) -> QDialog.DialogCode:
+        """As the user entering these in the dialog, and OK."""
+        if "poll" in entered:
+            dialog.poll_interval.setValue(entered["poll"])
+        if "list" in entered:
+            dialog.list_name.setText(entered["list"])
+        dialog.accept()
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(PreferencesDialog, "exec", enter)
+    stopped = window._session  # the bucket of the window fixture does not exist, so its syncing has stopped
+    window.preferences()
+    assert window._session is not stopped  # OK in the preferences makes syncing that has stopped try again
+    wait_for(lambda: window._sync.failure is not None)  # which stops again: there is still no bucket
+    S3Access(preferences.bucket).create_bucket()
+    window.preferences()
+    session = window._session
+    wait_for(lambda: window._sync.status.last_synced is not None)  # syncing now
+
+    entered["poll"] = 300
+    window.preferences()
+    assert window._session is session  # the same session and Sync
+    assert (preferences.poll_s, window._sync.poll_s) == (300, 300)
+    assert window._sync.failure is None and window._sync.status.running
+
+    entered["list"] = "another"
+    window.preferences()
+    assert window._session is not session  # another list is another session
+    assert window._sync.poll_s == 300

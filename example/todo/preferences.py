@@ -35,12 +35,17 @@ class TodoPreferences(Pref):
     window_tab = attrib(default=0, type=int)  # the tab that is shown
     items_columns = attrib(default="", type=str)
     usage_columns = attrib(default="", type=str)
+    log_columns = attrib(default="", type=str)
     history_geometry = attrib(default="", type=str)
     history_columns = attrib(default="", type=str)
 
     def database_path(self) -> Path:
         """The local database file: the one named, or the default for the list."""
         return Path(self.database_file) if self.database_file else default_database_file(self.list_name)
+
+    def session_settings(self) -> tuple[str, str, Path, str]:
+        """What a Session is opened with for as long as it lasts: a change of any of these needs a new one. The poll interval is not one of them."""
+        return (self.bucket, self.list_name, self.database_path(), self.aws_profile)
 
     def profile_name(self) -> str | None:
         """The AWS profile as dsqlite and awsimple take it: None for the default credentials."""

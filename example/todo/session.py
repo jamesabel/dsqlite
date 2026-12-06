@@ -8,6 +8,7 @@ from .constants import TABLE
 from .preferences import TodoPreferences
 from .storage import StorageMeter
 from .store import TodoStore
+from .sync_log import SyncLog
 
 
 class Session:
@@ -24,7 +25,9 @@ class Session:
         self.store = TodoStore(self.db)
         # Everything dsqlite needs: which table to sync, and where. It notifies the other computers of each push, so
         # they pull within seconds; the poll interval is for a notification that does not arrive.
-        self.sync = Sync(self.db, preferences.bucket, preferences.list_name, [TABLE], poll_s=preferences.poll_s, profile_name=preferences.profile_name())
+        # dsqlite tells the log of each background sync (on_sync), and the log keeps those that moved data.
+        self.log = SyncLog(self.db)
+        self.sync = Sync(self.db, preferences.bucket, preferences.list_name, [TABLE], poll_s=preferences.poll_s, on_sync=self.log.record, profile_name=preferences.profile_name())
         self.sync.start()  # push local changes and pull the other computers' from now on, in the background
         self.storage = StorageMeter(self.sync)  # what the list holds in the bucket, for the usage tab
         self.storage.start()
@@ -33,7 +36,6 @@ class Session:
         """Stop syncing and close the database."""
         self.storage.stop()
         try:
-            if self.sync.failure is None:  # a failure has ended the background thread already, and the window has shown it
-                self.sync.stop()
+            self.sync.stop()  # it does not raise: a fault that ended the syncing is in sync.failure, and the window has shown it
         finally:
             self.db.close()

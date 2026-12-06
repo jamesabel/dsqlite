@@ -3,7 +3,7 @@
 import logging
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from types import TracebackType
 from typing import Any, Self
 
@@ -13,7 +13,7 @@ from msqlite import Database
 
 from ._bucket import Bucket
 from ._local import Local
-from ._types import Change, SchemaMismatchError, Stamp, Stored, SyncResult, SyncStatus, Trigger, Usage
+from ._types import Change, SchemaMismatchError, Stamp, Stored, SyncEvent, SyncResult, SyncStatus, Trigger, Usage
 
 log = logging.getLogger("dsqlite")
 
@@ -40,11 +40,16 @@ class Sync:
     :param bucket: an existing S3 bucket
     :param name: the name of this database in the bucket, shared by all its replicas (several databases can share a bucket)
     :param tables: the tables to sync; each needs a declared primary key and the same schema on every replica
+    :param poll_s: seconds between background pulls when no notification arrives. There is no default: each pull
+        costs S3 requests, so how often is the application's decision. It can be changed at any time (``poll_s``).
     :param notifications: tell peers about each push, and listen for theirs, through awsimple Pub/Sub (SNS, SQS and
         DynamoDB) while the background thread runs. Without it, peers are found by polling alone.
-    :param poll_s: seconds between background pulls when no notification arrives
     :param local_poll_s: seconds between background checks of the local database for changes to push
     :param snapshot_every: upload a snapshot after this many change objects have been pushed or pulled (0 for never)
+    :param on_sync: called with a SyncEvent after each sync of the background thread that reached the bucket, whether
+        it found a change or not (e.g. to keep a log). It is called on the background thread, so it should be quick;
+        an exception it raises ends the thread like any other fault. Calls of sync() are not reported: they return
+        their result.
     :param profile_name: the AWS profile to use (the default profile if not given)
     :param aws_access_key_id: AWS credentials, instead of a profile's
     :param aws_secret_access_key: AWS credentials, instead of a profile's
@@ -58,10 +63,11 @@ class Sync:
         name: str,
         tables: Sequence[str],
         *,
+        poll_s: float,
         notifications: bool = True,
-        poll_s: float = 60.0,
         local_poll_s: float = 1.0,
         snapshot_every: int = 1000,
+        on_sync: Callable[[SyncEvent], None] | None = None,
         profile_name: str | None = None,
         aws_access_key_id: str | None = None,
         aws_secret_access_key: str | None = None,
@@ -73,11 +79,24 @@ class Sync:
         self._bucket = Bucket(bucket, name, self._aws)
         self._channel = f"dsqlite-{bucket}-{name}"
         self._notifications = notifications
-        self._poll_s = poll_s
+        self.poll_s = poll_s
         self._local_poll_s = local_poll_s
         self._snapshot_every = snapshot_every
+        self._on_sync = on_sync
         self._lock = threading.Lock()  # one sync cycle at a time
         self._worker: _Worker | None = None
+        self._failure: Exception | None = None  # what ended the background thread that stop() has stopped, if a fault did
+
+    @property
+    def poll_s(self) -> float:
+        """Seconds between background pulls when no notification arrives. Setting it takes effect in the wait in progress."""
+        return self._poll_s
+
+    @poll_s.setter
+    def poll_s(self, seconds: float) -> None:
+        if not seconds > 0:
+            raise ValueError(f"poll_s must be greater than 0, got {seconds!r}")
+        self._poll_s = seconds
 
     @property
     def replica(self) -> str:
@@ -169,7 +188,7 @@ class Sync:
     # snapshots
 
     def snapshot(self) -> str:
-        """Upload a snapshot of the current state, which new replicas start from. Returns its key."""
+        """Upload a snapshot of the current state, which new replicas start from, and delete the snapshots but the newest two. Returns its key."""
         with self._lock:
             return self._snapshot()
 
@@ -178,6 +197,7 @@ class Sync:
         changes, positions = self._local.snapshot()
         key = self._bucket.put_snapshot(self.replica, changes, positions)
         self._local.snapshot_uploaded()
+        self._bucket.delete_old_snapshots()  # this one has replaced them
         return key
 
     # history
@@ -214,15 +234,20 @@ class Sync:
         """Start syncing on a background thread: soon after each local write, on each peer's notification, and every poll_s."""
         if self._worker is not None:
             raise RuntimeError("already started")
+        self._failure = None
         self._worker = _Worker(self)
         self._worker.start()
 
     def stop(self) -> None:
-        """Stop the background thread after its current cycle, and raise the exception that ended it, if one did."""
+        """
+        Stop the background thread after its current cycle. It does not raise: if a fault had ended the thread, that
+        is still what ``failure`` returns and raise_if_failed() raises, until the next start(). (Leaving a ``with``
+        block does raise it.)
+        """
         worker, self._worker = self._worker, None
         if worker is not None:
             worker.stop()
-            worker.raise_if_failed()
+            self._failure = worker._failure
 
     def wake(self) -> None:
         """
@@ -235,13 +260,14 @@ class Sync:
 
     def raise_if_failed(self) -> None:
         """Raise the exception that ended the background thread, if one did."""
-        if self._worker is not None:
-            self._worker.raise_if_failed()
+        failure = self.failure
+        if failure is not None:
+            raise failure
 
     @property
     def failure(self) -> Exception | None:
-        """The exception that ended the background thread, or None while it runs (or was never started)."""
-        return None if self._worker is None else self._worker._failure
+        """The exception that ended the background thread, also after stop(). None if no fault ended it (or it was never started)."""
+        return self._failure if self._worker is None else self._worker._failure
 
     @property
     def status(self) -> SyncStatus:
@@ -249,7 +275,7 @@ class Sync:
         unpushed = self._local.has_unpushed()
         worker = self._worker
         if worker is None:
-            return SyncStatus(unpushed=unpushed)
+            return SyncStatus(unpushed=unpushed, problem=self._failure)
         return SyncStatus(
             running=worker.is_alive(),
             syncing=worker._syncing,
@@ -265,6 +291,8 @@ class Sync:
 
     def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, traceback: TracebackType | None) -> None:
         self.stop()
+        if exc_type is None:  # an exception of the block itself is not replaced
+            self.raise_if_failed()
 
 
 class _Worker(threading.Thread):
@@ -283,6 +311,8 @@ class _Worker(threading.Thread):
         self._pub: Pub | None = None
         self._sub: Sub | None = None
         self._failure: Exception | None = None
+        self._unpublished: list[str] = []  # the keys pushed that the peers have not been told of, because the notifications had not started
+        self._publishing = threading.Lock()  # guards it: the application's thread pushes too, if it calls Sync.sync()
         # for Sync.status
         self._syncing = False  # in a cycle
         self._last_synced: float | None = None  # when the last cycle that reached the bucket ended
@@ -306,12 +336,15 @@ class _Worker(threading.Thread):
                     node.request_exit()
 
     def _cycle(self) -> None:
-        """One sync, and the notifications once the bucket has been reached."""
+        """One sync, and the notifications once the bucket has been reached. Then the application is told of the sync."""
+        event: SyncEvent | None = None
         self._syncing = True
         try:
-            self._sync.sync()
+            result = self._sync.sync()
+            event = SyncEvent(time.time(), self._trigger, result)  # the sync is done, whatever the notifications do
             if self._sync._notifications:
                 self._notify()
+                self._publish()  # what this cycle pushed before the notifications had started: the first push of a run
             self._last_synced, self._last_trigger, self._postponed = time.time(), self._trigger, None
         except BotoCoreError as e:
             # Being offline is a normal state: local reads and writes carry on, and the next cycle tries again.
@@ -325,6 +358,9 @@ class _Worker(threading.Thread):
             log.warning(f"sync postponed, AWS refused the request for now: {e}")
         finally:
             self._syncing = False
+        # Outside the handlers above: what the application's function raises is its own fault, not AWS being away.
+        if event is not None and self._sync._on_sync is not None:
+            self._sync._on_sync(event)
 
     def _notify(self) -> None:
         """Start Pub/Sub once the bucket has been reached, and fail if either has."""
@@ -352,16 +388,27 @@ class _Worker(threading.Thread):
             self.wake("notification")
 
     def publish(self, key: str) -> None:
-        """Tell the other replicas that this one has pushed the object ``key`` (if the notifications have started)."""
-        if self._pub is not None:
-            self._pub.publish({"replica": self._sync.replica, "key": key})
+        """Tell the other replicas that this one has pushed the object ``key``: now, or once the notifications have started."""
+        if self._sync._notifications:
+            with self._publishing:
+                self._unpublished.append(key)
+            self._publish()
+
+    def _publish(self) -> None:
+        """Tell the other replicas of the pushes they have not been told of, if the notifications have started."""
+        with self._publishing:
+            if self._pub is not None:
+                for key in self._unpublished:
+                    self._pub.publish({"replica": self._sync.replica, "key": key})
+                self._unpublished.clear()
 
     def _wait(self) -> None:
         """Wait for a peer's notification, the application's request, a local change, or the poll interval, and note which it was."""
-        deadline = time.monotonic() + self._sync._poll_s
+        started = time.monotonic()
         self._trigger = "poll"  # unless something ends the wait before the interval has passed
-        while not self._stop_event.is_set() and time.monotonic() < deadline:
-            if self._wake.wait(min(self._sync._local_poll_s, max(0.0, deadline - time.monotonic()))):
+        # The interval is read each time round: the application can change it (Sync.poll_s) during the wait.
+        while not self._stop_event.is_set() and (left := started + self._sync.poll_s - time.monotonic()) > 0:
+            if self._wake.wait(min(self._sync._local_poll_s, left)):
                 self._wake.clear()
                 self._trigger = self._wake_trigger
                 return
@@ -374,11 +421,7 @@ class _Worker(threading.Thread):
         self._stop_event.set()
         self._wake.set()
         self.join()
+        self._publish()  # a push made after the last cycle's, by the application's own sync()
         if self._pub is not None:
             self._pub.join()  # sends what was published
         # The subscriber is a daemon thread in an SQS long poll of up to 20 seconds; it exits by itself.
-
-    def raise_if_failed(self) -> None:
-        """Raise the exception that ended the thread, if one did."""
-        if self._failure is not None:
-            raise self._failure

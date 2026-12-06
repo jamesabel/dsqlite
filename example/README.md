@@ -27,7 +27,7 @@ and syncing restarts.
 | List name | The name of the list in the bucket, so one bucket can hold several lists (default `todo`) |
 | Database file | The local database file (default `<list name>.sqlite` in the per-user data directory, see below) |
 | AWS profile | The AWS profile to use (default: the default credentials) |
-| Poll interval | How often to look for other computers' changes when no notification arrives, in seconds, minutes or hours (default 60 seconds, from 5 seconds to 24 hours). Each look costs S3 requests |
+| Poll interval | How often to look for other computers' changes when no notification arrives, in seconds, minutes or hours (default 60 seconds, from 5 seconds to 24 hours). Each look costs S3 requests. A change takes effect at once, without restarting the syncing |
 
 They are stored with the [pref](https://pypi.org/project/pref/) library, in `dsqlite_todo.db` in the per-user
 configuration directory (on Windows, `%LOCALAPPDATA%\<user name>\dsqlite_todo`: the application gives the local user
@@ -77,6 +77,18 @@ so the AWS credentials need access to those too. Changes then arrive within seco
 not arrive, the application also looks for changes at the poll interval of the preferences: once a minute unless
 changed, since every look costs S3 requests.
 
+## Sync log
+
+The **Sync log** tab lists the syncs of this computer that moved data, newest first: when it was, what made it sync
+(a change on this computer or on another, a scheduled check, a manual sync, or the start of the application), and
+how many changes of items it sent and received. A sync that found nothing to send or receive is not listed.
+"Received but outdated" counts changes from other computers that were not applied, because this computer had a newer
+change of the same item.
+
+dsqlite reports each background sync to the function given as `Sync(..., on_sync=...)`. The application keeps the
+ones that moved data in a table of the local database that is not synced, so each computer has its own log, which is
+still there the next time the application starts. It keeps the newest 500.
+
 ## Logging
 
 The application logs with [Balsa](https://pypi.org/project/balsa/) to `dsqlite_todo.log` in the per-user log
@@ -95,14 +107,15 @@ The application is the package `example/todo`:
 | `store.py` | `TodoStore`, the todo table: plain msqlite |
 | `preferences.py` | `TodoPreferences` and the default database file |
 | `session.py` | `Session`: the local database and its `dsqlite.Sync` |
-| `bucket.py` | Recognizing a missing bucket, and creating it |
+| `bucket.py` | Creating the bucket when syncing found that it does not exist |
 | `logs.py` | Logging with Balsa |
 | `instance.py` | `SingleInstance`: one running instance per user of a computer |
 | `storage.py` | `StorageMeter`: what the list holds in the bucket, measured in the background |
 | `status.py` | The sync status line: how the syncing is doing, in words |
 | `usage.py` | The AWS usage and storage as rows of numbers, sizes and estimated costs |
+| `sync_log.py` | `SyncLog`: the syncs that moved data, kept in a local table |
 | `widgets.py` | What the user interface shares: a read-only table, a form dialog, and saving and restoring positions and column widths |
-| `dialogs.py`, `usage_tab.py`, `window.py` | The user interface |
+| `dialogs.py`, `usage_tab.py`, `log_tab.py`, `window.py` | The user interface |
 | `app.py`, `__main__.py` | The application and its system tray icon |
 
 ## What it shows

@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `Sync(..., on_sync=...)`: a function that is called with a `SyncEvent` (when, what made it sync, and its
+  `SyncResult`) after each sync of the background thread.
+- `Sync.poll_s` can be assigned while syncing, and takes effect in the wait in progress.
+- `BucketNotFoundError`, raised when the bucket does not exist, however S3 says so.
+- `example/todo`: a "Sync log" tab that lists the syncs that sent or received changes.
+
+### Changed
+
+- `Sync` has no default `poll_s` any more: the application gives one.
+- `Sync.stop()` does not raise the fault that ended the background thread. `Sync.failure` and
+  `Sync.raise_if_failed()` have it, now also after `stop()`, and leaving a `with` block raises it.
+- A table with a unique index that is partial or on an expression is refused with `TableError`. A row replaced
+  through such an index was not recorded as deleted.
+
+- A new snapshot deletes the old ones but the newest two, which are what a bucket would mostly grow by. This needs
+  the `s3:DeleteObject` permission; without it the snapshots stay, with a warning. Change objects are still never
+  deleted.
+
+### Fixed
+
+- The first push of a run is announced to the other replicas once the notifications have started. It was not
+  announced at all, so they found it at their next poll.
+- `uuid7()` on Python 3.12 and 3.13 gives UUIDs that sort in the order they were made, also within a millisecond,
+  as it does from 3.14.
+
 ## 0.1.0 (2026-12-05)
 
 ### Added

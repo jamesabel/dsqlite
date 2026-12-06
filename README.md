@@ -16,6 +16,7 @@ No service runs anywhere: the bucket is the only thing the replicas share.
 - **Newest write wins**, per row. Writes are ordered by a hybrid logical clock, with ties broken by replica id.
 - **Atomic.** A local transaction is pushed whole, and a peer applies each pushed object in one transaction.
 - **Crash safe.** A crash loses no committed local change, and bucket objects are written once and never changed.
+  Only old snapshots are ever deleted.
 - **History.** Every write of every row is kept, so an earlier state of a row can be restored.
 
 ## Quick start
@@ -28,7 +29,7 @@ db = Database("app.sqlite")
 with db.write() as tx:
     tx.execute("CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, size INTEGER, digest BLOB)")
 
-sync = Sync(db, bucket="my-bucket", name="app", tables=["files"])  # no network request yet
+sync = Sync(db, bucket="my-bucket", name="app", tables=["files"], poll_s=60)  # no network request yet
 
 with db.write() as tx:  # use the database exactly as before
     tx.execute("INSERT INTO files VALUES ('a.txt', 12, NULL)")
@@ -45,6 +46,10 @@ with sync:  # or sync.start() ... sync.stop()
 ```
 
 Run the same code against the same bucket and `name` on each machine. The bucket must already exist.
+
+`poll_s` is how often, in seconds, the background thread looks for the other replicas' changes when no notification
+arrives. It has no default, because each look costs S3 requests: with notifications it is only a fallback and can be
+long. Assign `sync.poll_s` to change it while syncing.
 
 A complete application, a todo list in the system tray shared between computers, is in [example/](example/README.md).
 
@@ -66,7 +71,8 @@ current stamp, and is added to the history either way.
 
 Change objects are never deleted, so the bucket holds the complete history. A snapshot is uploaded every
 `snapshot_every` change objects (default 1000, counted across runs of the application) or by `sync.snapshot()`; a new replica starts from the newest snapshot
-and reads only the change objects after it.
+and reads only the change objects after it. A snapshot is a copy of the whole database, so each new one deletes the
+old ones but the newest two: nothing reads them, and they would be most of what the bucket costs to keep.
 
 ## History
 
@@ -83,9 +89,10 @@ every change object in the bucket.
 ## Notifications and AWS permissions
 
 While the background thread runs, each push is announced through awsimple `Pub`/`Sub`, so peers pull within
-seconds instead of waiting for the next poll (`poll_s`, default 60). This uses SNS, SQS and a DynamoDB table in
+seconds instead of waiting for the next poll (`poll_s`). This uses SNS, SQS and a DynamoDB table in
 addition to S3, and the credentials need access to them. With `Sync(..., notifications=False)` only S3 is used
-(`s3:GetObject`, `s3:PutObject`, `s3:ListBucket`, `s3:GetBucketLocation`) and peers are found by polling.
+(`s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:ListBucket`, `s3:GetBucketLocation`) and peers are found by
+polling. Without `s3:DeleteObject` syncing works as before, but old snapshots stay in the bucket, with a warning.
 
 Credentials come from the usual AWS configuration, or pass `profile_name`, `aws_access_key_id`,
 `aws_secret_access_key` and `region_name`.
@@ -97,6 +104,11 @@ returns at once.
 now, when it last synced and what made it sync then (its start, the poll interval, a notification, a local change
 or `wake()`), whether local changes are waiting to be pushed, and what the problem is if there is one (offline or
 refused for now, which is retried, or the fault that stopped it).
+
+`Sync(..., on_sync=function)` has the function called with a `SyncEvent` after each sync of the background thread
+that reached the bucket: when it was, what made it sync, and its `SyncResult` (the changes pushed, applied and
+superseded, all zero if it found no change). It is for keeping a log of the syncs. The function is called on the
+background thread, so it should be quick, and an exception it raises stops the syncing like any other fault.
 
 ## Usage and cost
 
@@ -128,7 +140,9 @@ The [todo example](example/README.md) turns both into estimated costs.
 - Offline: `sync()` raises the botocore error; the background thread logs a warning and tries again next cycle.
   It does the same when AWS refuses a request for a reason that passes: throttling, a server error, or credentials
   that have expired (renew them and syncing carries on). Any other refusal, such as access denied, ends the thread.
-- `Sync.raise_if_failed()` and `Sync.stop()` raise whatever ended the background thread; `Sync.failure` returns it.
+- `Sync.failure` returns whatever ended the background thread and `Sync.raise_if_failed()` raises it, also after
+  `Sync.stop()`, which does not raise. Leaving a `with sync:` block does raise it.
+- `BucketNotFoundError`: the bucket does not exist. dsqlite does not create it.
 - `ReplicaIdConflictError`: two databases share a replica id, because a database file was copied. Call
   `sync.new_replica_id()` once on the copy.
 - A remote change that violates a local constraint raises `sqlite3.IntegrityError` and nothing from that object is
@@ -157,8 +171,8 @@ The [todo example](example/README.md) turns both into estimated costs.
   after changing the schema.
 - Constraints other than the primary key are local. There are no transactions or constraints across machines.
 - A row that `INSERT OR REPLACE`, `UPDATE OR REPLACE` or `REPLACE` deletes because the new row has its unique values
-  is recorded as deleted. The exception is a unique index that is partial or on an expression: a row deleted through
-  one of those is not seen as a delete unless `PRAGMA recursive_triggers` is on.
+  is recorded as deleted. A unique index that is partial or on an expression can not be covered that way, so a table
+  that has one is refused (`TableError`).
 - A table that is left out of `tables` is no longer recorded from then on. Its earlier history stays in the database.
 - A table that already has rows when `Sync` is first attached has them recorded as written at that moment.
 - Meant for 2 to around 20 replicas, databases up to a few GB and bursty writes, not sustained high write rates.

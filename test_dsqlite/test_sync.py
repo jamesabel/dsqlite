@@ -4,6 +4,7 @@ import random
 import shutil
 import sqlite3
 import time
+import uuid
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -11,7 +12,7 @@ import pytest
 from awsimple import Pub, S3Access
 from botocore.exceptions import ClientError, EndpointConnectionError
 
-from dsqlite import ReplicaIdConflictError, Stored, Sync, SyncResult, SyncStatus, Usage
+from dsqlite import BucketNotFoundError, ReplicaIdConflictError, Stored, Sync, SyncEvent, SyncResult, SyncStatus, Usage
 from dsqlite._bucket import Bucket, load
 
 from .helpers import FAST, client_error, execute, make_database, offline_error, rows, wait_for
@@ -28,7 +29,8 @@ class Replica:
         self.sync = self.new_sync(**kwargs)
 
     def new_sync(self, tables: Sequence[str] = ("files",), **kwargs: object) -> Sync:
-        """Another Sync of this database, as the next run of the application makes one."""
+        """Another Sync of this database, as the next run of the application makes one. It polls once a minute unless told otherwise."""
+        kwargs.setdefault("poll_s", 60.0)
         return Sync(self.db, self.bucket, "db", tables, **kwargs)  # type: ignore[arg-type]
 
     def execute(self, *statements: str) -> None:
@@ -247,7 +249,7 @@ def test_a_copied_database_is_detected_and_fixed_with_a_new_replica_id(tmp_path:
     a.db.close()
     shutil.copy(tmp_path / "a.sqlite", tmp_path / "copy.sqlite")
     copy_db = make_database(tmp_path, name="copy")  # opens the copy
-    copy = Sync(copy_db, bucket, "db", ["files"])
+    copy = Sync(copy_db, bucket, "db", ["files"], poll_s=60.0)
     assert copy.replica == a.sync.replica
     execute(copy_db, "UPDATE files SET size = 2")
     a.sync.sync()
@@ -322,8 +324,16 @@ def test_the_background_thread_survives_being_offline_and_reports_faults(
     assert isinstance(a.sync.failure, ZeroDivisionError)
     with pytest.raises(ZeroDivisionError):
         a.sync.raise_if_failed()
+    a.sync.stop()  # does not raise: the application has the fault already, or asks for it
+    assert isinstance(a.sync.failure, ZeroDivisionError)  # it is kept
+    assert isinstance(a.sync.status.problem, ZeroDivisionError) and not a.sync.status.running
     with pytest.raises(ZeroDivisionError):
-        a.sync.stop()
+        a.sync.raise_if_failed()
+    failure.clear()
+    with a.sync:  # started again: the fault of the run before is gone
+        assert a.sync.failure is None
+        wait_for(lambda: a.sync.status.last_synced is not None)
+    assert a.sync.failure is None
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
@@ -437,8 +447,9 @@ def test_the_background_thread_ends_on_a_refusal_that_does_not_pass(tmp_path: Pa
     fail_keys(monkeypatch, [client_error("AccessDenied", 403)])
     a.sync.start()
     wait_for(lambda: a.sync.failure is not None)
+    a.sync.stop()
     with pytest.raises(ClientError, match="AccessDenied"):
-        a.sync.stop()
+        a.sync.raise_if_failed()
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
@@ -521,3 +532,147 @@ def test_status_says_what_made_the_background_thread_sync(tmp_path: Path, bucket
     polling = Replica(tmp_path, bucket, "b", notifications=False, **FAST)
     with polling.sync:
         wait_for(lambda: polling.sync.status.last_trigger == "poll")
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_on_sync_is_told_of_each_background_sync_with_what_made_it_and_what_it_did(tmp_path: Path, bucket: str) -> None:
+    events: list[SyncEvent] = []
+    # No notifications and a poll interval far longer than the test, so each sync here has one known cause.
+    a = Replica(tmp_path, bucket, "a", notifications=False, poll_s=3600.0, local_poll_s=0.05, on_sync=events.append)
+    b = Replica(tmp_path, bucket, "b")
+    before = time.time()
+    with a.sync:
+        wait_for(lambda: len(events) == 1)
+        assert (events[0].trigger, events[0].result) == ("start", SyncResult())  # a sync that found no change is told too
+        a.execute("INSERT INTO files VALUES ('x', 1, NULL)", "INSERT INTO files VALUES ('y', 2, NULL)")
+        wait_for(lambda: len(events) == 2)
+        assert (events[1].trigger, events[1].result) == ("local", SyncResult(pushed=2))
+        b.execute("INSERT INTO files VALUES ('z', 3, NULL)")
+        b.sync.sync()
+        a.sync.wake()
+        wait_for(lambda: len(events) == 3)
+        assert (events[2].trigger, events[2].result) == ("manual", SyncResult(applied=1))
+        assert before <= events[0].when <= events[1].when <= events[2].when <= time.time()
+    assert a.sync.sync() == SyncResult()  # a call of sync() returns its result, and is not told
+    assert len(events) == 3
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_an_exception_of_on_sync_ends_the_background_thread(tmp_path: Path, bucket: str, thread_failure_expected: None) -> None:
+    def fails(event: SyncEvent) -> None:
+        raise ValueError("the application's fault")
+
+    a = Replica(tmp_path, bucket, "a", notifications=False, on_sync=fails, **FAST)
+    a.sync.start()
+    wait_for(lambda: a.sync.failure is not None)
+    assert not a.sync.status.syncing
+    a.sync.stop()
+    with pytest.raises(ValueError, match="the application's fault"):
+        a.sync.raise_if_failed()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_leaving_the_with_block_raises_the_fault_that_ended_the_background_thread(tmp_path: Path, bucket: str, monkeypatch: pytest.MonkeyPatch, thread_failure_expected: None) -> None:
+    a = Replica(tmp_path, bucket, "a", notifications=False, **FAST)
+    fail_keys(monkeypatch, [ZeroDivisionError("a fault")])
+    with pytest.raises(ZeroDivisionError), a.sync:
+        wait_for(lambda: a.sync.failure is not None)
+    with pytest.raises(KeyError), a.sync:  # an exception of the block itself is the one that is raised
+        wait_for(lambda: a.sync.failure is not None)
+        raise KeyError("the block's own")
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+@pytest.mark.parametrize("unpushed_change", [False, True])
+def test_a_bucket_that_does_not_exist_is_a_bucket_not_found_error(tmp_path: Path, unpushed_change: bool, thread_failure_expected: None) -> None:
+    # With nothing to push the sync first lists the bucket, otherwise it first writes to it: S3 says the two differently.
+    missing = f"dsqlite-test-{uuid.uuid4().hex}"
+    a = Replica(tmp_path, missing, "a", notifications=False, **FAST)
+    if unpushed_change:
+        a.execute("INSERT INTO files VALUES ('x', 1, NULL)")
+    with pytest.raises(BucketNotFoundError, match=missing):
+        a.sync.sync()
+    with pytest.raises(BucketNotFoundError):
+        a.sync.stored()
+    a.sync.start()
+    wait_for(lambda: a.sync.failure is not None)  # it does not pass by itself, so it ends the background thread
+    a.sync.stop()
+    assert isinstance(a.sync.failure, BucketNotFoundError)
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_poll_interval_has_no_default_and_can_be_changed_while_syncing(tmp_path: Path, bucket: str) -> None:
+    db = make_database(tmp_path, SCHEMA, name="none")
+    with pytest.raises(TypeError, match="poll_s"):
+        Sync(db, bucket, "db", ["files"])  # type: ignore[call-arg]
+    with pytest.raises(ValueError, match="poll_s"):
+        Sync(db, bucket, "db", ["files"], poll_s=0)
+    # No notifications and a poll interval far longer than the test, so nothing delivers the change in time.
+    a = Replica(tmp_path, bucket, "a", notifications=False, poll_s=3600.0, local_poll_s=0.05)
+    b = Replica(tmp_path, bucket, "b")
+    assert a.sync.poll_s == 3600.0
+    with pytest.raises(ValueError, match="poll_s"):
+        a.sync.poll_s = -1
+    with a.sync:
+        wait_for(lambda: a.sync.status.last_trigger == "start")
+        b.execute("INSERT INTO files VALUES ('x', 1, NULL)")
+        b.sync.sync()
+        time.sleep(0.5)
+        assert a.rows() == []  # a is waiting for its hour to pass
+        a.sync.poll_s = 0.1  # which now ends the wait it is in
+        wait_for(lambda: a.rows() == [("x", 1, None)])
+        assert a.sync.status.last_trigger == "poll"
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_the_first_push_of_a_run_is_notified_once_the_notifications_have_started(tmp_path: Path, bucket: str) -> None:
+    # The poll interval is far longer than the test, so only a notification can deliver the change in time.
+    a = Replica(tmp_path, bucket, "a", poll_s=3600.0, local_poll_s=0.05)
+    b = Replica(tmp_path, bucket, "b", poll_s=3600.0, local_poll_s=0.05)
+    a.execute("INSERT INTO files VALUES ('x', 1, NULL)")  # written before a starts: its first cycle pushes it
+    b.sync.start()
+    try:
+        wait_for(lambda: b.sync._worker is not None and b.sync._worker._sub is not None)
+        time.sleep(2.0)  # let the subscription finish being set up
+        a.sync.start()  # its notifications start after that push
+        try:
+            wait_for(lambda: b.rows() == [("x", 1, None)], timeout_s=60.0)
+            assert b.sync.status.last_trigger == "notification"
+        finally:
+            a.sync.stop()
+    finally:
+        b.sync.stop()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_new_snapshot_deletes_the_old_ones_but_the_newest_two_and_no_change_object(tmp_path: Path, bucket: str) -> None:
+    a = Replica(tmp_path, bucket, "a")
+    made = []
+    for number in range(4):
+        a.execute(f"INSERT INTO files VALUES ('{number}', {number}, NULL)")
+        a.sync.sync()
+        made.append(a.sync.snapshot())
+        assert keys(bucket, "snapshots") == made[-2:]  # the one just made, and the one before it
+    assert len(keys(bucket, "changes")) == 4  # the full history stays
+    b = Replica(tmp_path, bucket, "b")
+    b.sync.sync()  # a new replica starts from the newest
+    assert b.rows() == a.rows()
+    assert len(b.rows()) == 4
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_credentials_that_may_not_delete_leave_the_old_snapshots_with_a_warning(tmp_path: Path, bucket: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    refusals = [client_error("AccessDenied", 403, "DeleteObject")]
+
+    def refuse(self: S3Access, s3_key: str) -> None:
+        raise refusals[0]
+
+    monkeypatch.setattr(S3Access, "delete_object", refuse)
+    a = Replica(tmp_path, bucket, "a")
+    made = [a.sync.snapshot() for _number in range(3)]  # each is made, and syncing carries on
+    assert keys(bucket, "snapshots") == made
+    assert "s3:DeleteObject" in caplog.text
+    assert a.sync.sync() == SyncResult()
+    refusals[0] = client_error("InternalError", 500, "DeleteObject")  # any other refusal is not swallowed
+    with pytest.raises(ClientError, match="InternalError"):
+        a.sync.snapshot()

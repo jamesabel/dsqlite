@@ -7,7 +7,7 @@ APPLICATION_AUTHOR = getpass.getuser()  # the local user: where the platform's p
 APPLICATION_TITLE = "Todo"  # what the user sees: the window, its message boxes and the system tray icon
 
 TABLE = "todo"  # the one synced table
-DEFAULT_POLL_S = 60  # the poll interval preference until the user changes it, which is dsqlite's default
+DEFAULT_POLL_S = 60  # the poll interval preference until the user changes it (dsqlite has no default: it is the application's to choose)
 POLL_UNITS = {"seconds": 1, "minutes": 60, "hours": 60 * 60}  # the units the poll interval can be entered in, and their seconds
 MIN_POLL_S = 5  # the shortest poll interval that can be entered: each look for changes costs S3 requests
 MAX_POLL_S = 24 * 60 * 60  # the longest

@@ -80,7 +80,7 @@ dsqlite's tables live in the application's database, created by `db.migrate(MIGR
   gets two more pairs of triggers: BEFORE INSERT/UPDATE note the rows that have the NEW row's unique values in
   `dsqlite_replaced`, and AFTER INSERT/UPDATE, which only fire if the write happened, record them as deleted. The
   BEFORE trigger empties the table first, because a write that did not happen (`INSERT OR IGNORE`) leaves its notes
-  behind. Partial and expression unique indexes are not covered. The note is one indexed SELECT per unique index in
+  behind. A table with a partial or expression unique index is refused (`TableError`), since such an index cannot be covered. The note is one indexed SELECT per unique index in
   a UNION (`Table.replaced_select()`); joined with OR instead, SQLite reads the whole table on every write.
 - **Only the synced tables have dsqlite triggers.** `install()` drops those it no longer wants on a table and
   `remove_unsynced()` those of tables left out of `tables`. A push range with no changes of synced tables is
@@ -94,13 +94,21 @@ dsqlite's tables live in the application's database, created by `db.migrate(MIGR
   what detects two databases sharing a replica id (`ReplicaIdConflictError`).
 - **A committed seq range holds only whole transactions**, because SQLite serializes writers. That is what makes G5
   hold without tracking transaction boundaries.
-- **Bucket objects are never overwritten or deleted.** All writes go through `Bucket._put_once()`.
+- **Bucket objects are never overwritten**, and only old snapshots are deleted (the owner's decision, 2026-12-05,
+  for the bucket's cost): each new snapshot deletes all but the newest two (`Bucket.delete_old_snapshots()`).
+  Registrations and change objects are never deleted, so a replica can be offline indefinitely and the bucket holds
+  the full history. All writes go through `Bucket._put_once()`.
 - **One `S3Access` per thread** (an awsimple requirement); `Bucket.s3` is thread-local. `Bucket.usage()` (the public
   `Sync.usage`) adds up the request counts awsimple keeps in each of them (`S3Access.usage`). `Bucket.stored()` (the
   public `Sync.stored()`) lists the database's objects for their number and size.
 - Offline (`BotoCoreError`) is a normal state, and so is a refusal by AWS that passes (`_is_transient()`: throttling,
   5xx, expired credentials): the background thread warns and retries, also while starting the notifications.
-  Anything else ends the thread and is re-raised by `Sync.stop()` and `Sync.raise_if_failed()`.
+  Anything else ends the thread and is kept for `Sync.failure` and `Sync.raise_if_failed()`, also after `Sync.stop()`,
+  which does not raise. A bucket that does not exist is a `BucketNotFoundError` (`Bucket._found()`), which does not pass.
+- A push made before the notifications have started (the first of a run) is published once they have
+  (`_Worker._unpublished`).
+- `_Worker._cycle()` calls the application's `on_sync` after its handlers for AWS being away, not inside them: an
+  exception of the application's function must end the thread, not be taken for AWS's.
 
 ## Non-goals (from the brief)
 

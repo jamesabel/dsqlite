@@ -1,4 +1,4 @@
-"""The main window: the list of items and what can be done with them, and the AWS usage of the syncing."""
+"""The main window: the list of items and what can be done with them, the AWS usage of the syncing, and the log of its syncs."""
 
 import logging
 
@@ -6,11 +6,12 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QBrush, QCloseEvent, QColor, QIcon, QPalette
 from PySide6.QtWidgets import QAbstractItemView, QDialog, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget
 
-from dsqlite import Sync, Usage
+from dsqlite import BucketNotFoundError, Sync, Usage
 
-from .bucket import bucket_is_missing, create_bucket
+from .bucket import create_bucket
 from .constants import APPLICATION_NAME, APPLICATION_TITLE, SYNC_STOPPED
 from .dialogs import HistoryDialog, ItemDialog, PreferencesDialog
+from .log_tab import SyncLogTab
 from .preferences import TodoPreferences
 from .session import Session
 from .status import status_text
@@ -31,8 +32,8 @@ log = logging.getLogger(APPLICATION_NAME)
 
 class TodoWindow(QMainWindow):
     """
-    The main window, with two tabs: the items, with a button for each thing that can be done with them, and the AWS
-    usage. It owns the Session, and replaces it when the preferences change or the bucket has been created.
+    The main window, with three tabs: the items, with a button for each thing that can be done with them, the AWS
+    usage, and the log of the syncs that moved data. It owns the Session, and replaces it when the preferences change or the bucket has been created.
 
     :param preferences: the stored preferences, which the window also edits
     :param icon: the window's icon
@@ -62,9 +63,11 @@ class TodoWindow(QMainWindow):
         self._table.currentCellChanged.connect(self._row_entered)
         self._table.cellClicked.connect(self._cell_clicked)
         self._usage_tab = UsageTab()
+        self._log_tab = SyncLogTab()
         self._tabs = QTabWidget()
         self._tabs.addTab(self._items_tab(), "Items")
         self._tabs.addTab(self._usage_tab, "AWS usage")
+        self._tabs.addTab(self._log_tab, "Sync log")
         self.setCentralWidget(self._tabs)
         self._restore_layout()
 
@@ -121,9 +124,17 @@ class TodoWindow(QMainWindow):
     # the session
 
     def preferences(self) -> None:
-        """Edit the preferences, then reopen the database and restart syncing with them."""
+        """
+        Edit the preferences. A new poll interval is given to the syncing as it runs; anything else (another bucket,
+        list, database file or AWS profile) reopens the database and restarts syncing, and so does syncing that has
+        stopped, which is how the user makes it try again.
+        """
+        before = self._preferences.session_settings()
         if PreferencesDialog(self, self._preferences).exec() == QDialog.DialogCode.Accepted:
-            self._restart_session()
+            if self._preferences.session_settings() != before or self._sync.failure is not None:
+                self._restart_session()
+            else:
+                self._sync.poll_s = self._preferences.poll_s
 
     def _restart_session(self) -> None:
         """Close the session and open one from the preferences as they are now."""
@@ -165,7 +176,7 @@ class TodoWindow(QMainWindow):
         if failure is None or self._failure_shown:
             return False
         self._failure_shown = True
-        if bucket_is_missing(failure):
+        if isinstance(failure, BucketNotFoundError):
             self._offer_to_create_bucket()
             return self._sync.failure is None
         log.warning(f"syncing has stopped: {failure!r}")
@@ -175,13 +186,14 @@ class TodoWindow(QMainWindow):
     # the list
 
     def refresh(self) -> None:
-        """Show the local table and the usage as they are now, and a failure of the syncing if there is a new one."""
+        """Show the local table, the usage and the sync log as they are now, and a failure of the syncing if there is a new one."""
         if self._show_failure():
             return
         self._location.setText(f"s3://{self._preferences.bucket}/{self._preferences.list_name}, this computer is replica {self._sync.replica[:8]}")
         self._sync_status.setText(status_text(self._sync.status))
         self._sync_button.setEnabled(self._sync.failure is None)  # there is nothing to ask of syncing that has stopped
         self._usage_tab.show_usage(self.usage(), self._session.storage.stored)
+        self._log_tab.show_entries(self._session.log.entries())
         items = self._store.items()
         # The times are shown as how long ago they were, so the texts change with time as well as with the items.
         shown = [("", item.title, item.description, item.assignee, ago(item.created), ago(item.modified), ago(item.finished)) for item in items]
@@ -306,6 +318,7 @@ class TodoWindow(QMainWindow):
         self._preferences.window_tab = self._tabs.currentIndex()
         self._preferences.items_columns = saved_columns(self._table)
         self._preferences.usage_columns = self._usage_tab.saved_columns()
+        self._preferences.log_columns = self._log_tab.saved_columns()
 
     def _restore_layout(self) -> None:
         """Put everything where save_layout() last found it. The first time there is nothing to restore, and it stays as built."""
@@ -313,6 +326,7 @@ class TodoWindow(QMainWindow):
         self._tabs.setCurrentIndex(self._preferences.window_tab)
         restore_columns(self._table, self._preferences.items_columns)
         self._usage_tab.restore_columns(self._preferences.usage_columns)
+        self._log_tab.restore_columns(self._preferences.log_columns)
 
     # showing and hiding
 

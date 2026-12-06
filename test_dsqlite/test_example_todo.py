@@ -1136,6 +1136,10 @@ def test_clear_deletes_the_entire_list_on_every_computer_and_in_the_bucket(windo
         assert window._items == [] and window._session.version == 3
         assert window._sync.failure is None
         window._store.add("tea", "", "")
+        # The other computer has only just started listening again, so it may miss the notification of this push and
+        # would then find it at its next poll, a minute away: ask it to look.
+        wait_for(lambda: not window._sync.status.unpushed)
+        other.sync.wake()
         wait_for(lambda: [item.title for item in other.store.items()] == ["tea"])
         # The log tab has each clearing with how it went, newest first: the log is the computer's own, and is not cleared.
         window.refresh()

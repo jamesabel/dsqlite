@@ -70,7 +70,9 @@ current stamp, and is added to the history either way.
 ```
 
 Change objects are never deleted, so the bucket holds the complete history. A snapshot is uploaded every
-`snapshot_every` change objects (default 1000, counted across runs of the application) or by `sync.snapshot()`; a new replica starts from the newest snapshot
+`snapshot_every` change objects (default 1000, counted across runs of the application) or by `sync.snapshot()`.
+One replica's snapshot serves them all: a replica that finds one due first looks whether another has uploaded one
+since it started counting, and replicas differ a little in when theirs is due. A new replica starts from the newest snapshot
 and reads only the change objects after it. A snapshot is a copy of the whole database, so each new one deletes the
 old ones but the newest two: nothing reads them, and they would be most of what the bucket costs to keep.
 
@@ -145,8 +147,11 @@ The [todo example](example/README.md) turns both into estimated costs.
 - `BucketNotFoundError`: the bucket does not exist. dsqlite does not create it.
 - `ReplicaIdConflictError`: two databases share a replica id, because a database file was copied. Call
   `sync.new_replica_id()` once on the copy.
-- A remote change that violates a local constraint raises `sqlite3.IntegrityError` and nothing from that object is
-  applied.
+- A remote change that violates a constraint of the local database (a foreign key, a unique index, a check) does not
+  stop the syncing. Nothing of its object is applied; the object waits and is tried again at each sync, the replica
+  it is from is in `SyncResult.held`, and a warning is logged. If it only needed a row from another replica it is
+  applied in the same sync, after that one; otherwise it is applied once the application has changed the local data
+  so that it fits. Changes of other replicas, and local pushes, carry on meanwhile.
 
 ## Limits
 
@@ -166,9 +171,14 @@ The [todo example](example/README.md) turns both into estimated costs.
 - A natural key is right only where the same key always means the same row and never changes, such as the name
   of a setting.
 - The whole row is replaced: two machines editing different columns of one row do not merge.
-- The schema of a synced table must be the same on every replica. Changes from a replica with a different schema
-  are held (reported in `SyncResult.held` and as a warning) until the local schema matches; create a new `Sync`
-  after changing the schema.
+- The schema of the synced tables is fixed for a database in a bucket, and the same on every replica. dsqlite takes
+  no part in a migration: an application that changes the schema starts over, on every computer. It calls
+  `dsqlite.start_over(db)`, which removes everything dsqlite keeps in the database (its triggers and tables, with
+  the history and the replica id) and leaves the application's tables alone, and then creates its `Sync` under a
+  `name` that nothing has synced under yet. The rows that are there are recorded as written at that moment. A
+  replica that meets a change of another schema raises `SchemaMismatchError`.
+- A local database syncs with one bucket and `name`. Creating a `Sync` on it for another raises
+  `TargetChangedError`; `start_over(db)` is how it is moved.
 - Constraints other than the primary key are local. There are no transactions or constraints across machines.
 - A row that `INSERT OR REPLACE`, `UPDATE OR REPLACE` or `REPLACE` deletes because the new row has its unique values
   is recorded as deleted. A unique index that is partial or on an expression can not be covered that way, so a table

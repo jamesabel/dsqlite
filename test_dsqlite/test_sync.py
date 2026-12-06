@@ -2,7 +2,6 @@
 
 import random
 import shutil
-import sqlite3
 import time
 import uuid
 from collections.abc import Sequence
@@ -12,10 +11,10 @@ import pytest
 from awsimple import Pub, S3Access
 from botocore.exceptions import ClientError, EndpointConnectionError
 
-from dsqlite import BucketNotFoundError, ReplicaIdConflictError, Stored, Sync, SyncEvent, SyncResult, SyncStatus, Usage
+from dsqlite import BucketNotFoundError, ReplicaIdConflictError, SchemaMismatchError, Stored, Sync, SyncEvent, SyncResult, SyncStatus, TargetChangedError, Usage, start_over
 from dsqlite._bucket import Bucket, load
 
-from .helpers import FAST, client_error, execute, make_database, offline_error, rows, wait_for
+from .helpers import FAST, client_error, execute, make_database, offline_error, rows, trigger_tables, wait_for
 
 SCHEMA = "CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER, note TEXT)"
 
@@ -23,9 +22,9 @@ SCHEMA = "CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER, note TEXT)"
 class Replica:
     """One database file and its Sync."""
 
-    def __init__(self, directory: Path, bucket: str, name: str, schema: str = SCHEMA, **kwargs: object) -> None:
+    def __init__(self, directory: Path, bucket: str, name: str, *schema: str, **kwargs: object) -> None:
         self.bucket = bucket
-        self.db = make_database(directory, schema, name=name)
+        self.db = make_database(directory, *(schema or (SCHEMA,)), name=name)
         self.sync = self.new_sync(**kwargs)
 
     def new_sync(self, tables: Sequence[str] = ("files",), **kwargs: object) -> Sync:
@@ -113,13 +112,12 @@ def test_replicas_converge_after_random_concurrent_writes_g2(tmp_path: Path, buc
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
 def test_a_transaction_is_pushed_and_applied_whole_g5(tmp_path: Path, bucket: str) -> None:
     a = Replica(tmp_path, bucket, "a")
-    b = Replica(tmp_path, bucket, "b", schema="CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER CHECK (size < 100), note TEXT)")
+    b = Replica(tmp_path, bucket, "b", "CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER CHECK (size < 100), note TEXT)")
     a.execute("INSERT INTO files VALUES ('ok', 1, NULL)", "INSERT INTO files VALUES ('too big', 100, NULL)")
     a.sync.sync()
     (key,) = keys(bucket, "changes")
     assert len(load(S3Access(bucket).read_bytes(key))["changes"]) == 2  # one object holds the whole transaction
-    with pytest.raises(sqlite3.IntegrityError):  # the second row violates b's local constraint
-        b.sync.sync()
+    assert b.sync.sync().held == [a.sync.replica]  # the second row violates b's local constraint: the object waits
     assert b.rows() == []  # so the first row was not applied either
     assert b.sync._local.peer_positions() == {}
 
@@ -170,18 +168,155 @@ def test_local_reads_and_writes_work_offline_g1(tmp_path: Path, bucket: str, mon
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
-def test_changes_wait_for_a_matching_schema(tmp_path: Path, bucket: str, caplog: pytest.LogCaptureFixture) -> None:
-    a = Replica(tmp_path, bucket, "a", schema="CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER, note TEXT, owner TEXT)")
-    b = Replica(tmp_path, bucket, "b")
+def test_a_change_of_another_schema_is_an_error_and_a_schema_change_starts_over_under_a_new_name(tmp_path: Path, bucket: str) -> None:
+    a, b = Replica(tmp_path, bucket, "a"), Replica(tmp_path, bucket, "b")
+    a.execute("INSERT INTO files VALUES ('x', 1, NULL)")
+    a.sync.sync()
+    b.sync.sync()
+    # a changes its schema and carries on as if nothing had happened: b is told, and nothing is applied.
+    a.execute("ALTER TABLE files ADD COLUMN owner TEXT", "INSERT INTO files VALUES ('y', 2, NULL, 'me')")
+    a.new_sync().sync()
+    with pytest.raises(SchemaMismatchError, match="start over"):
+        b.sync.sync()
+    assert b.rows() == [("x", 1, None)]
+    # What a schema change takes: each replica starts over, under a name that nothing has synced under.
+    b.execute("ALTER TABLE files ADD COLUMN owner TEXT")
+    synced = []
+    for replica in (a, b):
+        with pytest.raises(TargetChangedError, match="start over"):
+            Sync(replica.db, bucket, "db2", ["files"], poll_s=60.0)  # not without starting over
+        start_over(replica.db)
+        synced.append(Sync(replica.db, bucket, "db2", ["files"], poll_s=60.0))
+    assert synced[0].replica != a.sync.replica  # a new replica
+    for sync in (*synced, *synced):
+        sync.sync()
+    assert a.rows() == b.rows() == [("x", 1, None, None), ("y", 2, None, "me")]
+    assert synced[0].history("files", "y")[0].row == {"path": "y", "size": 2, "note": None, "owner": "me"}  # the history starts again
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_schema_mismatch_ends_the_background_thread(tmp_path: Path, bucket: str, thread_failure_expected: None) -> None:
+    a = Replica(tmp_path, bucket, "a", "CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER, note TEXT, owner TEXT)")
+    b = Replica(tmp_path, bucket, "b", notifications=False, **FAST)
     a.execute("INSERT INTO files VALUES ('x', 1, NULL, 'me')")
     a.sync.sync()
-    assert b.sync.sync().held == [a.sync.replica]
-    assert "held until the local schema matches" in caplog.text
+    b.sync.start()
+    wait_for(lambda: b.sync.failure is not None)
+    b.sync.stop()
+    assert isinstance(b.sync.failure, SchemaMismatchError)
     assert b.rows() == []
-    b.execute("ALTER TABLE files ADD COLUMN owner TEXT")
-    upgraded = b.new_sync()
-    assert upgraded.sync().applied == 1
-    assert b.rows() == [("x", 1, None, "me")]
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_start_over_removes_what_dsqlite_keeps_and_leaves_the_applications_tables(tmp_path: Path, bucket: str) -> None:
+    a = Replica(tmp_path, bucket, "a")
+    a.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, text TEXT)", "INSERT INTO notes VALUES (1, 'kept')", "INSERT INTO files VALUES ('x', 1, NULL)")
+    a.sync.sync()
+    start_over(a.db)
+    start_over(a.db)  # again is harmless
+    assert trigger_tables(a.db) == {}
+    assert [name for (name,) in rows(a.db, "sqlite_master WHERE name LIKE 'dsqlite%'", "name")] == []
+    assert a.rows() == [("x", 1, None)] and rows(a.db, "notes", "id") == [(1, "kept")]
+    a.execute("INSERT INTO files VALUES ('y', 2, NULL)")  # not recorded: there are no triggers
+    again = a.new_sync()  # the same bucket and name would do too, as a new replica
+    assert again.replica != a.sync.replica
+    assert again.sync().pushed == 2  # the rows as they are, recorded as written now
+
+
+CHILD = """
+CREATE TABLE child (id TEXT PRIMARY KEY, parent TEXT);
+"""
+# Refuses a child whose parent is not there, as a foreign key would.
+NEEDS_PARENT = "CREATE TRIGGER needs_parent BEFORE INSERT ON child WHEN NOT EXISTS (SELECT 1 FROM files WHERE path = NEW.parent) BEGIN SELECT RAISE(ABORT, 'no parent'); END"
+
+
+def family(directory: Path, bucket: str, name: str, **kwargs: object) -> Replica:
+    """A replica with the files table and a child table whose rows need a row of files."""
+    return Replica(directory, bucket, name, SCHEMA, CHILD, NEEDS_PARENT, tables=("files", "child"), **kwargs)
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_change_that_needs_another_replicas_change_is_applied_after_it_in_the_same_sync(
+    tmp_path: Path, bucket: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    a, b, c = (family(tmp_path, bucket, name) for name in "abc")
+    a.execute("INSERT INTO files VALUES ('p', 1, NULL)")
+    a.sync.sync()
+    b.sync.sync()
+    b.execute("INSERT INTO child VALUES ('k', 'p')")  # needs what a wrote
+    b.sync.sync()
+    # Whichever of the two c pulls first, it ends with both: if the child comes first, it is tried again after the parent.
+    monkeypatch.setattr(Bucket, "replicas", lambda self: [b.sync.replica, a.sync.replica])  # the child's first
+    result = c.sync.sync()
+    assert (result.applied, result.held) == (2, [])
+    assert rows(c.db, "child", "id") == [("k", "p")]
+    assert "no parent" in caplog.text  # it was refused the first time round
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_change_that_violates_a_local_constraint_waits_without_stopping_the_sync_and_is_applied_when_it_can_be(tmp_path: Path, bucket: str, caplog: pytest.LogCaptureFixture) -> None:
+    a, b, c = (family(tmp_path, bucket, name) for name in "abc")
+    a.execute("INSERT INTO files VALUES ('p', 1, NULL)", "INSERT INTO child VALUES ('k', 'p')")
+    a.sync.sync()
+    c.execute("INSERT INTO files VALUES ('other', 3, NULL)")
+    c.sync.sync()
+    # b's own data does not allow a's object: here, a check of b's that the others do not have.
+    b.execute("CREATE TRIGGER no_p BEFORE INSERT ON files WHEN NEW.path = 'p' BEGIN SELECT RAISE(ABORT, 'no p here'); END")
+    b.execute("INSERT INTO files VALUES ('mine', 2, NULL)")
+    result = b.sync.sync()
+    assert result.held == [a.sync.replica]
+    assert (result.pushed, result.applied) == (1, 1)  # its own change is pushed, and c's is applied
+    assert "no p here" in caplog.text
+    assert rows(b.db, "child", "id") == []  # nothing of the object was applied
+    assert b.sync.sync().held == [a.sync.replica]  # it waits, and is tried again
+    with b.sync:  # nor does it end the background thread
+        wait_for(lambda: b.sync.status.last_synced is not None)
+        assert b.sync.failure is None
+    b.execute("DROP TRIGGER no_p")  # the application makes room for it
+    result = b.sync.sync()
+    assert (result.applied, result.held) == (2, [])
+    assert rows(b.db, "child", "id") == [("k", "p")]
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_snapshot_that_violates_a_local_constraint_waits_too(tmp_path: Path, bucket: str) -> None:
+    a = Replica(tmp_path, bucket, "a")
+    a.execute("INSERT INTO files VALUES ('p', 1, NULL)")
+    a.sync.sync()
+    a.sync.snapshot()
+    b = Replica(tmp_path, bucket, "b")
+    b.execute("CREATE TRIGGER no_p BEFORE INSERT ON files WHEN NEW.path = 'p' BEGIN SELECT RAISE(ABORT, 'no p here'); END")
+    assert b.sync.sync().held == ["snapshot"]
+    b.execute("DROP TRIGGER no_p")
+    assert b.sync.sync().held == []
+    assert b.rows() == [("p", 1, None)]
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_one_replicas_snapshot_serves_them_all(tmp_path: Path, bucket: str) -> None:
+    a, b = Replica(tmp_path, bucket, "a", snapshot_every=2), Replica(tmp_path, bucket, "b", snapshot_every=2)
+    b.sync.sync()  # b is there from the start, so it pulls a's objects and does not start from a snapshot
+    for number in range(2):
+        a.execute(f"INSERT INTO files VALUES ('{number}', {number}, NULL)")
+        a.sync.sync()
+    (first,) = keys(bucket, "snapshots")  # a's, after its second push
+    b.sync.sync()  # b has pulled two objects, so one is due for it as well: it finds a's and uploads none
+    assert keys(bucket, "snapshots") == [first]
+    b.execute("INSERT INTO files VALUES ('b', 9, NULL)")
+    b.sync.sync()  # one object since: not due
+    assert keys(bucket, "snapshots") == [first]
+    b.execute("INSERT INTO files VALUES ('c', 9, NULL)")
+    b.sync.sync()  # two since, and no newer snapshot than the one it knows: this one is b's to upload
+    assert len(keys(bucket, "snapshots")) == 2
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_replicas_differ_in_when_their_snapshot_is_due(tmp_path: Path, bucket: str) -> None:
+    replicas = [Replica(tmp_path, bucket, f"r{number}", snapshot_every=1000) for number in range(12)]
+    due = {replica.sync._snapshot_due() for replica in replicas}
+    assert all(1000 <= number < 1250 for number in due)
+    assert len(due) > 6  # spread out, so one finds a snapshot due before the others and theirs is not needed
+    assert Replica(tmp_path, bucket, "exact", snapshot_every=2).sync._snapshot_due() == 2  # too few to spread
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.

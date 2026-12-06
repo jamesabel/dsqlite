@@ -101,6 +101,15 @@ MIGRATIONS: list[tuple[int, str]] = [
         );
         """,
     ),
+    (
+        3,
+        """
+        -- The bucket and name that this state syncs with, once a Sync has been created.
+        ALTER TABLE dsqlite_state ADD COLUMN target TEXT;
+        -- The newest snapshot in the bucket that this replica knows of: the one it uploaded, or found when one was due.
+        ALTER TABLE dsqlite_state ADD COLUMN snapshot_seen TEXT;
+        """,
+    ),
 ]
 
 # Milliseconds since the Unix epoch. julianday() is used because unixepoch('subsec') needs SQLite 3.42.
@@ -336,6 +345,18 @@ def _unique_indexes(tx: Transaction, name: str) -> tuple[tuple[tuple[str, str], 
                 raise TableError(f'table "{name}" has a unique index that is {kind} ("{row[1]}"): a row replaced through it could not be recorded as deleted')
             indexes.append(tuple((str(key[2]), str(key[4])) for key in keys))
     return tuple(sorted(indexes))
+
+
+def remove_all(tx: Transaction) -> None:
+    """Remove everything dsqlite keeps in the database: its triggers, its tables, and the record of its schema version."""
+    for name, _table_name, _sql in _own_triggers(tx):
+        tx.execute(f"DROP TRIGGER {quote_identifier(name)}")
+    tables = [str(row[0]) for row in tx.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()]
+    for name in tables:
+        if name.startswith(PREFIX):
+            tx.execute(f"DROP TABLE {quote_identifier(name)}")
+    if "msqlite_migrations" in tables:  # where msqlite keeps the version of named migrations
+        tx.execute("DELETE FROM msqlite_migrations WHERE name = 'dsqlite'")
 
 
 def _own_triggers(tx: Transaction) -> list[tuple[str, str, str]]:

@@ -246,12 +246,17 @@ class Bucket:
             return 0
         return len(old)
 
+    def newest_snapshot(self) -> str | None:
+        """The key of the newest snapshot, or None if there is no snapshot."""
+        keys = self._keys(self._prefix("snapshots"))
+        return keys[-1] if keys else None
+
     def latest_snapshot(self) -> tuple[list[Change], dict[str, int]] | None:
         """The changes and positions of the newest snapshot (see put_snapshot()), or None if there is no snapshot."""
-        keys = self._keys(self._prefix("snapshots"))
-        if not keys:
+        key = self.newest_snapshot()
+        if key is None:
             return None
-        payload = self._get(keys[-1])
+        payload = self._get(key)
         return _changes(payload), {str(replica): int(seq) for replica, seq in payload["positions"].items()}
 
     # usage

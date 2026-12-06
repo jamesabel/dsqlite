@@ -1017,3 +1017,20 @@ def test_a_new_poll_interval_is_given_to_the_running_sync_and_other_preferences_
     window.preferences()
     assert window._session is not session  # another list is another session
     assert window._sync.poll_s == 300
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_database_file_that_is_given_another_list_starts_over_and_keeps_its_items(window: TodoWindow, preferences: TodoPreferences, caplog: pytest.LogCaptureFixture) -> None:
+    S3Access(preferences.bucket).create_bucket()
+    window._store.add("milk", "", "")
+    window._restart_session()
+    wait_for(lambda: len(S3Access(preferences.bucket).keys(f"{preferences.list_name}/changes/")) == 1)
+    replica = window._sync.replica
+    preferences.list_name = "another"  # the same database file (the preferences fixture names one), another list
+    window._restart_session()
+    assert "starting over" in caplog.text
+    assert window._sync.replica != replica  # a new replica
+    window.refresh()
+    assert [item.title for item in window._items] == ["milk"]  # the items are still there
+    wait_for(lambda: len(S3Access(preferences.bucket).keys("another/changes/")) == 1)  # and are sent to the new list
+    assert window._sync.failure is None

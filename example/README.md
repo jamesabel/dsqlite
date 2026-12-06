@@ -29,6 +29,10 @@ and syncing restarts.
 | AWS profile | The AWS profile to use (default: the default credentials) |
 | Poll interval | How often to look for other computers' changes when no notification arrives, in seconds, minutes or hours (default 60 seconds, from 5 seconds to 24 hours). Each look costs S3 requests. A change takes effect at once, without restarting the syncing |
 
+If the preferences name another bucket or list for a database file that has already synced, the application starts
+over with `dsqlite.start_over()`: the items stay and are sent to the new place as they are now, and the history of
+their earlier changes is dropped.
+
 They are stored with the [pref](https://pypi.org/project/pref/) library, in `dsqlite_todo.db` in the per-user
 configuration directory (on Windows, `%LOCALAPPDATA%\<user name>\dsqlite_todo`: the application gives the local user
 name where the platform's directories have an author level).

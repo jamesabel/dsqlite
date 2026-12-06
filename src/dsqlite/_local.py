@@ -10,8 +10,24 @@ from typing import Any
 
 from msqlite import Database, Transaction
 
-from ._sql import CHANGE_COLUMNS, MIGRATIONS, ROW_COLUMNS, SEQ, STAMP, STAMP_COLUMNS, Table, check_database, install, quote_identifier, read_table, remove_unsynced, same_stamp, stamp_columns
-from ._types import Change, HistoryError, SchemaMismatchError, Stamp, TableError, key_of, values_of
+from ._sql import (
+    CHANGE_COLUMNS,
+    MIGRATIONS,
+    ROW_COLUMNS,
+    SEQ,
+    STAMP,
+    STAMP_COLUMNS,
+    Table,
+    check_database,
+    install,
+    quote_identifier,
+    read_table,
+    remove_all,
+    remove_unsynced,
+    same_stamp,
+    stamp_columns,
+)
+from ._types import Change, HistoryError, SchemaMismatchError, Stamp, TableError, TargetChangedError, key_of, values_of
 
 # Conditions on dsqlite_change (alias c), for Local._read():
 _CURRENT = f"EXISTS (SELECT 1 FROM dsqlite_row AS r WHERE r.tbl = c.tbl AND r.key = c.key AND {same_stamp('r', 'c')})"  # the change is the current state of its row
@@ -28,6 +44,23 @@ def _peer_positions(tx: Transaction) -> dict[str, int]:
     return {str(row[0]): int(row[1]) for row in tx.execute("SELECT replica, last_seq FROM dsqlite_peer").fetchall()}
 
 
+START_OVER = "The schema of the synced tables is fixed for a database in a bucket: after a schema change, start over (dsqlite.start_over())."
+
+
+def start_over(db: Database) -> None:
+    """
+    Remove everything dsqlite keeps in a database: its triggers and its tables, with the history and the replica id.
+    The application's tables and their rows are not touched. No Sync of the database may be in use.
+
+    The next Sync created on the database starts from scratch, as on a database dsqlite has never seen: a new
+    replica, whose existing rows are recorded as written at that moment. This is how an application changes the
+    schema of its synced tables, or moves a database to another bucket or name: it starts over under a name that
+    nothing has synced under yet, on every computer. dsqlite takes no other part in a migration.
+    """
+    with db.write() as tx:
+        remove_all(tx)
+
+
 class Local:
     """
     dsqlite's tables and triggers in one local database.
@@ -38,15 +71,22 @@ class Local:
 
     :param db: the application's database
     :param tables: the names of the tables to sync
+    :param target: where the database syncs (the bucket and name), which then stays the same: a database that has
+        synced somewhere else is refused with TargetChangedError. None for no such check.
     """
 
-    def __init__(self, db: Database, tables: Sequence[str]) -> None:
+    def __init__(self, db: Database, tables: Sequence[str], target: str | None = None) -> None:
         if not tables:
             raise TableError("no tables to sync")
         self.db = db
         db.migrate(MIGRATIONS, name="dsqlite")
         with db.write() as tx:
             check_database(tx)
+            if target is not None:
+                recorded = tx.execute("SELECT target FROM dsqlite_state").fetchone()[0]
+                if recorded is not None and recorded != target:
+                    raise TargetChangedError(f"this database has synced with {recorded}: to sync it with {target}, start over (dsqlite.start_over())")
+                tx.execute("UPDATE dsqlite_state SET target = ?", (target,))
             self.tables = {name: read_table(tx, name) for name in tables}
             for table in self.tables.values():
                 install(tx, table)
@@ -110,7 +150,7 @@ class Local:
     def _check(table: Table, change: Change) -> None:
         """Raise SchemaMismatchError if the change's row does not have exactly the table's columns."""
         if change.row is not None and set(change.row) != set(table.columns):
-            raise SchemaMismatchError(f'table "{table.name}" has columns {sorted(table.columns)} here, the change has {sorted(change.row)}')
+            raise SchemaMismatchError(f'table "{table.name}" has columns {sorted(table.columns)} here, the change has {sorted(change.row)}. {START_OVER}')
 
     def _write(self, tx: Transaction, table: Table, change: Change) -> None:
         """Put or delete the change's row in its table."""
@@ -168,7 +208,8 @@ class Local:
         ``objects`` is how many change objects the changes are, which count towards the next snapshot.
         Returns (changes that won, changes that were superseded).
 
-        Raises SchemaMismatchError, leaving the database untouched, if a change does not fit the local schema.
+        Raises SchemaMismatchError if a change does not fit the local schema, and sqlite3.IntegrityError if writing
+        one violates a constraint of the local database. Either leaves the database untouched.
         """
         applied = superseded = 0
         with self.db.write() as tx:
@@ -176,7 +217,7 @@ class Local:
             newest = Stamp(0, 0, "")
             for change in changes:
                 if change.table not in self.tables:
-                    raise SchemaMismatchError(f'table "{change.table}" is not synced here')
+                    raise SchemaMismatchError(f'table "{change.table}" is not synced here. {START_OVER}')
                 table = self.tables[change.table]
                 self._check(table, change)
                 stamp = change.stamp
@@ -249,7 +290,13 @@ class Local:
         with self.db.read() as tx:
             return int(tx.execute("SELECT objects_since_snapshot FROM dsqlite_state").fetchone()[0])
 
-    def snapshot_uploaded(self) -> None:
-        """Start counting change objects towards the next snapshot again."""
+    def snapshot_seen(self) -> str | None:
+        """The key of the newest snapshot in the bucket that this replica knows of, if it knows of one."""
+        with self.db.read() as tx:
+            seen = tx.execute("SELECT snapshot_seen FROM dsqlite_state").fetchone()[0]
+        return None if seen is None else str(seen)
+
+    def snapshot_uploaded(self, key: str) -> None:
+        """The bucket has the snapshot ``key``, uploaded by this replica or by another: start counting change objects towards the next one again."""
         with self.db.write() as tx:
-            tx.execute("UPDATE dsqlite_state SET objects_since_snapshot = 0")
+            tx.execute("UPDATE dsqlite_state SET objects_since_snapshot = 0, snapshot_seen = ?", (key,))

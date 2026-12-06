@@ -70,7 +70,8 @@ current stamp, and is added to the history either way.
 ```
 
 Change objects are not deleted until the schema changes, so the bucket holds the complete history since then. A snapshot is uploaded every
-`snapshot_every` change objects (default 1000, counted across runs of the application) or by `sync.snapshot()`.
+`snapshot_every` change objects (default 1000, counted across runs of the application) or by `sync.snapshot()`,
+which pushes the local changes first.
 One replica's snapshot serves them all: a replica that finds one due first looks whether another has uploaded one
 since it started counting, and replicas differ a little in when theirs is due. A new replica starts from the newest snapshot
 and reads only the change objects after it. A snapshot is a copy of the whole database, so each new one deletes the
@@ -134,8 +135,9 @@ returns at once.
 
 `sync.status` says how the background syncing is doing, for a status line: whether it is running and syncing right
 now, when it last synced and what made it sync then (its start, the poll interval, a notification, a local change
-or `wake()`), whether local changes are waiting to be pushed, and what the problem is if there is one (offline or
-refused for now, which is retried, or the fault that stopped it).
+or `wake()`), whether local changes are waiting to be pushed, which replicas' changes wait for a local constraint
+(`held`), and what the problem is if there is one (offline or refused for now, which is retried, or the fault that
+stopped it).
 
 `Sync(..., on_sync=function)` has the function called with a `SyncEvent` after each sync of the background thread
 that reached the bucket: when it was, what made it sync, and its `SyncResult` (the changes pushed, applied and
@@ -204,7 +206,7 @@ The [todo example](example/README.md) turns both into estimated costs.
 - The synced tables have exactly one schema, on every replica, and the bucket holds it: the first replica to sync
   writes it there (the columns of each table with their types, NOT NULL, defaults and primary key, and the
   `CREATE TABLE` statement), and every other replica compares its own with it before it pushes or pulls anything.
-  `sync.global_schema()` reads it.
+  The order in which a table declares its columns is not part of it. `sync.global_schema()` reads it.
 - dsqlite takes no part in a migration. An application that changes the schema gives the new one the next
   `schema_version` (1 unless given), and starts over, on every computer: it changes its tables, calls
   `dsqlite.start_over(db)`, which removes everything dsqlite keeps in the database (its triggers and tables, with
@@ -223,10 +225,17 @@ The [todo example](example/README.md) turns both into estimated costs.
 - A schema change is the nuclear option, and how to get through one is up to the application. Everything that was
   synced before it is useless from then on. What carries over is only the rows that the application keeps in its
   tables. Schema changes should be rare, ideally never.
-- A replica raises `SchemaMismatchError` when it syncs if the bucket has a newer version than its own (another
-  replica has changed the schema: this one must change to it and start over), or other columns under its version.
-  If two replicas publish a new version at the same time, the first one written stands and the other is compared
-  with it.
+- A replica raises `SchemaMismatchError` when it syncs if its schema is not the bucket's. Which mismatch it is, and
+  so what there is to do, is the subclass: `NewerSchemaError` (the bucket has a newer version, which is its
+  `version`: another replica has changed the schema, and this one must change to it and start over),
+  `UnpublishedSchemaError` (the bucket does not have this version: `change_schema()` makes the change),
+  `DifferentSchemaError` (other tables or columns under the same version) and `LocalSchemaVersionError` (the local
+  database has synced under another version and has not started over). If two replicas publish a new version at
+  the same time, the first one written stands and the other is compared with it.
+- A program that still runs an earlier version when the schema changes may write under that version's keys after
+  they were deleted, and a program with dsqlite 0.2.0 does not look at the schema at all. Nothing reads what they
+  write, and the first sync of each run of a replica of the current version deletes it. Update every program to a
+  dsqlite that has the schema in the bucket before the first schema change.
 - A local database syncs with one bucket and `name`. Creating a `Sync` on it for another raises
   `TargetChangedError`; `start_over(db)` is how it is moved.
 - Constraints other than the primary key are local. There are no transactions or constraints across machines.

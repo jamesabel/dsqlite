@@ -14,7 +14,23 @@ from msqlite import Database
 
 from ._bucket import Bucket, wire_text
 from ._local import START_OVER, Local, LocalCheck
-from ._types import Change, CheckIssue, CheckResult, GlobalSchema, SchemaMismatchError, Stamp, Stored, SyncEvent, SyncResult, SyncStatus, Trigger, Usage, row_issue
+from ._types import (
+    Change,
+    CheckIssue,
+    CheckResult,
+    DifferentSchemaError,
+    GlobalSchema,
+    NewerSchemaError,
+    Stamp,
+    Stored,
+    SyncEvent,
+    SyncResult,
+    SyncStatus,
+    Trigger,
+    UnpublishedSchemaError,
+    Usage,
+    row_issue,
+)
 
 log = logging.getLogger("dsqlite")
 
@@ -40,6 +56,14 @@ def _change_issues(where: Literal["local", "bucket"], message: str, changes: Ite
     for table, key in changes:
         by_table.setdefault(table, []).append(key)
     return [row_issue(where, message, table, keys) for table, keys in sorted(by_table.items())]
+
+
+def _columns(schema: dict[str, Any]) -> dict[str, list[Any]]:
+    """
+    The columns of each table of a schema (see table_schema() in _sql.py) by name, which is what replicas must have
+    in common. The order that a table declares them in is not: rows are synced by column name.
+    """
+    return {name: sorted(table["columns"], key=lambda column: str(column[0])) for name, table in schema.items()}
 
 
 class Sync:
@@ -109,6 +133,7 @@ class Sync:
         self._lock = threading.Lock()  # one sync cycle at a time
         self._worker: _Worker | None = None
         self._failure: Exception | None = None  # what ended the background thread that stop() has stopped, if a fault did
+        self._held: tuple[str, ...] = ()  # SyncResult.held of the last sync that completed, for the status
 
     @property
     def poll_s(self) -> float:
@@ -158,6 +183,7 @@ class Sync:
                 # change made meanwhile (Sync.change_schema() of another replica): if that is it, say so.
                 self._check_schema()  # raises SchemaMismatchError if the bucket has a newer version now
                 raise
+            self._held = tuple(result.held)
         return result
 
     def _check_schema(self, change: bool = False) -> None:
@@ -167,12 +193,16 @@ class Sync:
 
         The first replica ever to sync a database writes its schema to the bucket. After that a version is only
         written there, and what was synced before it deleted, if ``change`` says so (see change_schema()).
+
+        Once per run, and at a change, it also deletes what is left under the earlier versions: what a deletion did
+        not finish, and what a program that still runs an earlier version has written since (see _replaced()).
         """
         mine = self._schema_version
         versions = self._bucket.schema_versions()  # every sync, to learn of a new version while running
         if versions and versions[-1] > mine:
-            raise SchemaMismatchError(
-                f"the schema of this database in the bucket is now version {versions[-1]}, and this replica has version {mine}: change the tables to it, and start over (dsqlite.start_over())"
+            raise NewerSchemaError(
+                f"the schema of this database in the bucket is now version {versions[-1]}, and this replica has version {mine}: change the tables to it, and start over (dsqlite.start_over())",
+                versions[-1],
             )
         if self._schema_checked and not change:
             return
@@ -183,19 +213,27 @@ class Sync:
             earlier.append(1)  # what was synced before dsqlite wrote schemas is version 1 too
         if mine not in versions:
             if earlier and not change:
-                raise SchemaMismatchError(
+                raise UnpublishedSchemaError(
                     f"schema version {mine} is not in the bucket, which has what was synced as version {max(earlier)}. A schema change is made with Sync.change_schema(), which deletes that."
                 )
-            self._bucket.put_schema(self.replica, mine, self._local.schema)
-        theirs = self._bucket.get_schema(mine)
-        columns = {name: table["columns"] for name, table in self._local.schema.items()}
-        if {name: table["columns"] for name, table in theirs.items()} != columns:
-            raise SchemaMismatchError(f"the bucket has other tables or columns for schema version {mine} than this replica: {theirs} there, {self._local.schema} here. {START_OVER}")
+            self._bucket.put_schema(self.replica, mine, self._local.schema, sorted(earlier))
+        theirs, replaced = self._bucket.get_schema(mine)
+        if _columns(theirs) != _columns(self._local.schema):
+            raise DifferentSchemaError(f"the bucket has other tables or columns for schema version {mine} than this replica: {theirs} there, {self._local.schema} here. {START_OVER}")
         # A schema change makes everything synced before it useless. What is left of it once the new version is in
         # the bucket is deleted by whichever replica of the new version comes by.
-        for version in earlier:
+        for version in sorted({*earlier, *self._replaced(replaced)}):
             self._bucket.delete_version(version)
         self._schema_checked = True
+
+    def _replaced(self, replaced: list[int]) -> set[int]:
+        """
+        The earlier versions of the schema that a program may still write under, although they are deleted: those
+        that this version replaced (``replaced``, from its schema in the bucket), whose programs may have been in a
+        sync when it did, and version 1, which is where a dsqlite from before the schema was in the bucket writes
+        whatever the bucket has. What is found there is useless, and nothing else deletes it.
+        """
+        return {version for version in (*replaced, 1) if version < self._schema_version}
 
     def change_schema(self) -> None:
         """
@@ -223,7 +261,7 @@ class Sync:
         versions = self._bucket.schema_versions()
         if not versions:
             return None
-        return GlobalSchema(versions[-1], {name: str(table["sql"]) for name, table in self._bucket.get_schema(versions[-1]).items()})
+        return GlobalSchema(versions[-1], {name: str(table["sql"]) for name, table in self._bucket.get_schema(versions[-1])[0].items()})
 
     def _push(self, result: SyncResult) -> None:
         """Upload the local changes that are not in the bucket yet, as one object per seq range."""
@@ -303,9 +341,14 @@ class Sync:
     # snapshots
 
     def snapshot(self) -> str:
-        """Upload a snapshot of the current state, which new replicas start from, and delete the snapshots but the newest two. Returns its key."""
+        """
+        Upload a snapshot of the current state, which new replicas start from, and delete the snapshots but the
+        newest two. Returns its key. The local changes that are not in the bucket yet are pushed first.
+        """
         with self._lock:
             self._check_schema()  # a snapshot of another schema would be what every new replica starts from
+            # A replica that starts from the snapshot takes its rows as synced: each must be in the bucket as a change too.
+            self._push(SyncResult())
             return self._snapshot()
 
     def _snapshot(self) -> str:
@@ -374,13 +417,17 @@ class Sync:
         if versions and mine not in versions:
             issues.append(CheckIssue("bucket", f"schema version {mine} of this replica is not in the bucket, which has version {versions[-1]}"))
             return 0, 0, 0
+        replaced: list[int] = []
         if versions:
-            theirs = self._bucket.get_schema(mine)
-            if {name: table["columns"] for name, table in theirs.items()} != {name: table["columns"] for name, table in self._local.schema.items()}:
+            theirs, replaced = self._bucket.get_schema(mine)
+            if _columns(theirs) != _columns(self._local.schema):
                 issues.append(CheckIssue("local", f"the bucket has other tables or columns for schema version {mine} than this replica"))
                 return 0, 0, 0
         elif local.registered:
             issues.append(CheckIssue("bucket", "the schema of this database is not in the bucket, although this replica has synced with it"))
+        left = sum(len(self._bucket.version_keys(version)) for version in sorted({*versions[:-1], *self._replaced(replaced)}))
+        if left:
+            issues.append(CheckIssue("bucket", "objects that were synced under earlier versions of the schema are left in the bucket, which the first sync of a run deletes", count=left))
         replicas = self._bucket.replicas()
         if local.registered and self.replica not in replicas:
             issues.append(CheckIssue("bucket", "the registration of this replica is not in the bucket, so the others do not find its changes"))
@@ -502,7 +549,7 @@ class Sync:
         unpushed = self._local.has_unpushed()
         worker = self._worker
         if worker is None:
-            return SyncStatus(unpushed=unpushed, problem=self._failure)
+            return SyncStatus(unpushed=unpushed, problem=self._failure, held=self._held)
         return SyncStatus(
             running=worker.is_alive(),
             syncing=worker._syncing,
@@ -510,6 +557,7 @@ class Sync:
             last_trigger=worker._last_trigger,
             unpushed=unpushed,
             problem=worker._failure or worker._postponed,
+            held=self._held,
         )
 
     def __enter__(self) -> Self:

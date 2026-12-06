@@ -182,12 +182,14 @@ class Bucket:
         prefix = f"{self._name}/schemas/"
         return [int(key.removeprefix(prefix).removesuffix(SUFFIX)) for key in self._keys(prefix)]
 
-    def put_schema(self, replica: str, version: int, tables: dict[str, Any]) -> None:
+    def put_schema(self, replica: str, version: int, tables: dict[str, Any], replaces: list[int]) -> None:
         """
         Write the schema of a version, unless the bucket has that version already: the first replica to write it has
-        settled it, and the others compare theirs with it (get_schema()).
+        settled it, and the others compare theirs with it (get_schema()). ``replaces`` is the earlier versions that
+        the bucket had something of when this one was written, which is where a program that still runs one of
+        them may write after they are deleted.
         """
-        data = dump(_payload("schema", replica, version=version, tables=tables))
+        data = dump(_payload("schema", replica, version=version, tables=tables, replaces=replaces))
         try:
             with self._found():
                 self.s3.write_bytes(data, self._schema_key(version), overwrite=False)
@@ -196,10 +198,11 @@ class Bucket:
         with self._lock:
             self._uploaded_bytes += len(data)
 
-    def get_schema(self, version: int) -> dict[str, Any]:
-        """The schema of a version, by table (see table_schema() in _sql.py)."""
-        tables: dict[str, Any] = self._get(self._schema_key(version))["tables"]
-        return tables
+    def get_schema(self, version: int) -> tuple[dict[str, Any], list[int]]:
+        """The schema of a version, by table (see table_schema() in _sql.py), and the versions it replaced (see put_schema())."""
+        payload = self._get(self._schema_key(version))
+        tables: dict[str, Any] = payload["tables"]
+        return tables, [int(replaced) for replaced in payload.get("replaces", ())]  # a schema written by dsqlite 0.3.0 does not say
 
     def _changes_key(self, replica: str, seq: int) -> str:
         """The key of the change object of a replica that starts with a seq. The seq is zero-padded, so the keys list in seq order."""
@@ -311,9 +314,12 @@ class Bucket:
         and snapshots, and last its schema, so that a deletion that did not finish is seen and finished by the next
         replica. A schema change makes all of it useless. Returns False if these credentials may not delete.
         """
+        return self._delete([*self.version_keys(version), self._schema_key(version)], f"the objects of schema version {version}")
+
+    def version_keys(self, version: int) -> list[str]:
+        """The keys of everything that is synced under a version of the schema: its registrations, change objects and snapshots."""
         root = self._name if version == 1 else f"{self._name}/v{version}"
-        keys = [key for kind in ("replicas", "changes", "snapshots") for key in self._keys(f"{root}/{kind}/")]
-        return self._delete([*keys, self._schema_key(version)], f"the objects of schema version {version}")
+        return [key for kind in ("replicas", "changes", "snapshots") for key in self._keys(f"{root}/{kind}/")]
 
     def newest_snapshot(self) -> str | None:
         """The key of the newest snapshot, or None if there is no snapshot."""

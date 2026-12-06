@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `NewerSchemaError`, `UnpublishedSchemaError`, `DifferentSchemaError` and `LocalSchemaVersionError`: a
+  `SchemaMismatchError` is now one of these subclasses, which says which mismatch it is. `NewerSchemaError.version`
+  is the version that the bucket has.
+- `SyncStatus.held`: the replicas whose changes waited for a local constraint at the last sync.
+- The first sync of each run deletes what is left in the bucket under earlier versions of the schema, which a
+  program that still runs one of them may have written after the schema change. `Sync.check()` reports such
+  objects. A version's schema in the bucket records the versions it replaced.
+
+### Changed
+
+- The order in which a table declares its columns is no longer part of the schema: replicas whose tables have the
+  same columns in another order sync with each other.
+- `Sync.snapshot()` pushes the local changes first, so that a snapshot holds no row that the bucket does not have
+  as a change. A replica that started from such a snapshot had `Sync.check()` report it until the other pushed.
+- A replica of a schema version greater than 1 makes more listing requests at the first sync of each run: three for
+  each earlier version it looks at (those that its version replaced, and version 1).
+
 ## 0.3.0 (2026-12-05)
 
 ### Added

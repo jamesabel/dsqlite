@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A replica that had just started for the first time (or started over) missed the notifications of what its peers
+  pushed until it had subscribed, and found those changes only at its next poll. The background thread now
+  publishes a notification for itself until one arrives, which says that its subscription delivers, and then syncs
+  once more. `SyncEvent.trigger` and `SyncStatus.last_trigger` are `"start"` for that sync too.
+- A snapshot uploaded by a replica that had pushed nothing named that replica among those whose changes it
+  includes. A replica that started from it then had `Sync.check()` report a replica that is not registered in the
+  bucket. (Found by the new stress test, `uv run pytest -m stress`.)
+- About one replica in a thousand, and every replica of about one database in a thousand, could not use
+  notifications: awsimple 9.5.0 raised `AssertionError` for a replica id or a bucket and name whose hash was short,
+  which ended the background thread. dsqlite now needs awsimple 9.5.1, which has that fixed.
+
 ## 0.3.1 (2026-12-05)
 
 ### Added

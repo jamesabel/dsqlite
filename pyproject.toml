@@ -24,7 +24,8 @@ classifiers = [
 requires-python = ">=3.12"
 dependencies = [
     "msqlite>=1.3.0",
-    "awsimple>=9.5.0",
+    # 9.5.1: a channel or replica id whose hash is short in base 36 no longer ends the notifications with an AssertionError
+    "awsimple>=9.5.1",
 ]
 
 [project.urls]

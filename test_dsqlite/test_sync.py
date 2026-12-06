@@ -2,13 +2,14 @@
 
 import random
 import shutil
+import threading
 import time
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
-from awsimple import Pub, S3Access
+from awsimple import Pub, S3Access, Sub
 from botocore.exceptions import ClientError, EndpointConnectionError
 
 from dsqlite import (
@@ -1248,3 +1249,54 @@ def test_the_first_sync_of_a_run_deletes_what_a_program_of_an_earlier_schema_ver
     first = Replica(tmp_path, bucket, "first")
     first.sync._bucket = Bucket(bucket, "one", {}, 1)
     assert first.sync._replaced([]) == set()
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_what_a_peer_pushed_before_a_replica_was_listening_is_found_when_it_is_and_not_at_the_next_poll(tmp_path: Path, bucket: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    a = Replica(tmp_path, bucket, "a", poll_s=3600.0, local_poll_s=0.05)
+    b = Replica(tmp_path, bucket, "b", poll_s=3600.0, local_poll_s=0.05)
+    with a.sync:
+        wait_for(lambda: a.sync.status.last_synced is not None)
+        # b's subscription takes its time, as the first of a replica does at AWS: until then nothing reaches it.
+        subscribe = threading.Event()
+        real_start = Sub.start
+
+        def start_later(self: Sub) -> None:
+            def start() -> None:
+                subscribe.wait()
+                real_start(self)
+
+            threading.Thread(target=start, daemon=True).start()
+
+        monkeypatch.setattr(Sub, "start", start_later)
+        with b.sync:
+            wait_for(lambda: b.sync.status.last_synced is not None)
+            a.execute("INSERT INTO files VALUES ('x', 1, NULL)")
+            wait_for(lambda: not a.sync.status.unpushed)  # pushed, and b told of it, who is not listening yet
+            time.sleep(0.5)
+            assert b.rows() == []
+            subscribe.set()
+            wait_for(lambda: b.rows() == [("x", 1, None)])  # found once b's own notification says that it is listening
+            assert b.sync.status.last_trigger == "start"  # as it was before: no poll, and no notification of a's
+            # From then on it is told like any other, and a peer asking for its own notification is not a push.
+            a.execute("INSERT INTO files VALUES ('y', 2, NULL)")
+            wait_for(lambda: len(b.rows()) == 2 and b.sync.status.last_trigger == "notification" and not b.sync.status.syncing)
+            synced = b.sync.status.last_synced
+            worker = b.sync._worker
+            assert worker is not None and worker._listening
+            worker._on_message({"replica": a.sync.replica})
+            worker._on_message({"replica": b.sync.replica})  # nor is another of its own
+            time.sleep(0.3)
+            assert b.sync.status.last_synced == synced
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_snapshot_of_a_replica_that_has_pushed_nothing_does_not_make_it_a_peer_of_those_that_start_from_it(tmp_path: Path, bucket: str) -> None:
+    a, b, c = (Replica(tmp_path, bucket, name) for name in "abc")
+    a.execute("INSERT INTO files VALUES ('x', 1, NULL)")
+    a.sync.sync()
+    b.sync.sync()
+    b.sync.snapshot()  # b has written nothing, so it is not registered in the bucket
+    assert c.sync.sync().applied == 1  # c starts from b's snapshot
+    assert b.sync.replica not in c.sync._local.peer_positions()
+    assert c.sync.check().ok and b.sync.check().ok

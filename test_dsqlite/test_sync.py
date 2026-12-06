@@ -847,7 +847,8 @@ def test_the_first_push_of_a_run_is_notified_once_the_notifications_have_started
         a.sync.start()  # its notifications start after that push
         try:
             wait_for(lambda: b.rows() == [("x", 1, None)], timeout_s=60.0)
-            assert b.sync.status.last_trigger == "notification"
+            # The row is there before the sync that brought it is over, which is when its trigger is recorded.
+            wait_for(lambda: b.sync.status.last_trigger == "notification", timeout_s=60.0)
         finally:
             a.sync.stop()
     finally:

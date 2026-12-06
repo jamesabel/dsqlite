@@ -112,6 +112,17 @@ class Stored:
 
 
 @dataclass(frozen=True)
+class Peer:
+    """A replica of the database as the bucket knows it (Sync.peers()), e.g. for deciding which to retire."""
+
+    replica: str  # its id
+    retired: bool = False  # the application has retired it (Sync.retire())
+    # When it last wrote to the bucket what it has applied (time.time() there); None if it has not. While a replica
+    # that is not retired writes none, the others keep the record of every row deleted since its last.
+    acked: float | None = None
+
+
+@dataclass(frozen=True)
 class GlobalSchema:
     """The schema of a database's synced tables as the bucket has it, which is the one every replica has (Sync.global_schema())."""
 
@@ -201,6 +212,13 @@ class TargetChangedError(DSQLiteError):
     """
     The local database has synced with another bucket or under another name. What it has recorded belongs there, so
     to sync it somewhere else it starts over (see start_over()).
+    """
+
+
+class RetiredError(DSQLiteError):
+    """
+    This replica is retired (Sync.retire()): the others no longer wait for it, and may have forgotten deletes that it
+    has not applied. To sync the database again it starts over (start_over()), as a new replica.
     """
 
 

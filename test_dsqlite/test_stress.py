@@ -65,8 +65,14 @@ class Node:
         self._start()
 
     def _new_sync(self) -> Sync:
-        """The Sync of the next run of the node's application. A snapshot is due often, so that some nodes start from one."""
-        polls = {"poll_s": 2.0, "local_poll_s": 0.05} if self.background else {"poll_s": 60.0}
+        """
+        The Sync of the next run of the node's application. A snapshot is due often, so that some nodes start from one.
+
+        Nodes that are taken in turn keep no change object that a snapshot includes (``keep_changes_s=0``), so every
+        snapshot deletes them and every sync looks for a snapshot to start from again. Nodes with threads keep them
+        for the default time: the time is what lets a node finish reading what another is about to delete.
+        """
+        polls = {"poll_s": 2.0, "local_poll_s": 0.05} if self.background else {"poll_s": 60.0, "keep_changes_s": 0.0}
         return Sync(self.db, self.bucket, "db", ["files"], schema_version=self.version, snapshot_every=20, **polls)
 
     def _start(self) -> None:

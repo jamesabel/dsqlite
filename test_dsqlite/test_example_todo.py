@@ -1113,7 +1113,10 @@ def test_clear_deletes_the_entire_list_on_every_computer_and_in_the_bucket(windo
         window.clear()
         assert window._items == [] and window._session.version == 2
         # Everything that was synced of the list is gone from the bucket, and the list is version 2 there.
-        assert s3.keys(f"{name}/") == [f"{name}/schemas/0000000002.json.gz"]
+        # (The new Sync registers at its first sync, which may have happened by now.)
+        left = s3.keys(f"{name}/")
+        assert f"{name}/schemas/0000000002.json.gz" in left and all(key.startswith(f"{name}/v2/replicas/") for key in left if "/schemas/" not in key)
+        assert len([key for key in left if "/schemas/" in key]) == 1
         assert window._sync.failure is None
         assert window.usage().tier1_requests > usage.tier1_requests  # the requests of the Sync that was replaced are still counted
 

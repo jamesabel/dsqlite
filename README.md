@@ -16,8 +16,9 @@ No service runs anywhere: the bucket is the only thing the replicas share.
 - **Newest write wins**, per row. Writes are ordered by a hybrid logical clock, with ties broken by replica id.
 - **Atomic.** A local transaction is pushed whole, and a peer applies each pushed object in one transaction.
 - **Crash safe.** A crash loses no committed local change, and bucket objects are written once and never changed.
-  Only old snapshots are deleted, and everything from before a schema change.
-- **History.** Every write of every row is kept, so an earlier state of a row can be restored.
+  What is deleted is what a snapshot has replaced (older snapshots, and change objects once they are old enough),
+  and everything from before a schema change.
+- **History.** Every write of every row is kept in the local database, so an earlier state of a row can be restored.
 
 ## Quick start
 
@@ -66,16 +67,51 @@ current stamp, and is added to the history either way.
 ```
 <name>/replicas/<replica id>.json.gz             one per replica, so peers can find each other
 <name>/changes/<replica id>/<first seq>.json.gz  one per push
-<name>/snapshots/<time>-<replica id>.json.gz     full state, for starting a new replica
+<name>/snapshots/<time>-<replica id>.json.gz     a snapshot: full state, for starting a replica from
+<name>/snapshot-parts/<time>-<replica id>/<number>.json.gz   the rows of that snapshot, in parts of about 8 MB
+<name>/acks/<replica id>/<time>.json.gz          what a replica has applied, for forgetting deletes (see below)
 ```
 
-Change objects are not deleted until the schema changes, so the bucket holds the complete history since then. A snapshot is uploaded every
+A snapshot is uploaded every
 `snapshot_every` change objects (default 1000, counted across runs of the application) or by `sync.snapshot()`,
 which pushes the local changes first.
 One replica's snapshot serves them all: a replica that finds one due first looks whether another has uploaded one
 since it started counting, and replicas differ a little in when theirs is due. A new replica starts from the newest snapshot
 and reads only the change objects after it. A snapshot is a copy of the whole database, so each new one deletes the
-old ones but the newest two: nothing reads them, and they would be most of what the bucket costs to keep.
+old ones but the newest two: nothing reads them, and they would be most of what the bucket costs to keep. It is
+written and read a part at a time, so a database need not fit in memory to be uploaded or to start a new replica.
+
+A new snapshot also deletes the change objects that it and the one before it include, once they are older than
+`keep_changes_s` (default 30 days; `None` deletes none). So the bucket holds two snapshots and the changes of about
+the last 30 days, not every write ever made. A replica may still be away for any time: one that has not pulled for
+half of `keep_changes_s` starts from the newest snapshot again, as a new replica does, and keeps its own rows and
+history. Use the same `keep_changes_s` on every replica.
+
+## Deleted rows
+
+A replica remembers that a row was deleted, so that an older write of the row that arrives later does not bring it
+back. It forgets once that cannot happen any more: when the delete is older than `keep_changes_s` and every replica
+has applied it. To know that, each replica writes to the bucket what it has applied, about once a day (an "ack";
+`keep_changes_s / 30`), when it has synced with nothing left to push or pull. A snapshot then no longer has the
+deleted row either.
+
+Every replica counts, from its first sync, also one that only reads. So one that never syncs again keeps all the
+others from forgetting any delete made since it last did. Retire it:
+
+```python
+for peer in sync.peers():  # every replica the bucket knows: its id, whether it is retired, and when it last acked
+    print(peer.replica, peer.retired, peer.acked)
+
+sync.retire(replica_id)  # the others no longer wait for it
+```
+
+A retired replica that does sync again raises `RetiredError`. To rejoin, its application calls `start_over(db)`
+and syncs as a new replica.
+
+A database that is new to the bucket (a first sync, after `start_over()`, or after `new_replica_id()`) pulls before
+it pushes for the first time. A row it has that the bucket does not know, neither as a row nor as a delete, is
+added to the others as a write of that moment, also if they had once deleted it and have forgotten. So before a
+retired or long unused database rejoins, delete from it what should not come back.
 
 ## History
 
@@ -87,7 +123,7 @@ sync.restore("files", "a.txt", change.stamp)  # writes that state back as a new 
 ```
 
 A replica that started from a snapshot holds history from that point on. `sync.history(..., full=True)` also reads
-every change object in the bucket.
+every change object in the bucket, which has those of the last `keep_changes_s` at least.
 
 ## Checking
 
@@ -105,7 +141,7 @@ if not result.ok:
 - The local database: SQLite's integrity check, the change-capture triggers, and every row of the synced tables
   against what is recorded of it.
 - The bucket against the local database: the schema, every change this replica has pushed, and every change of
-  another replica that the local history has.
+  another replica that the local history has (or, for one whose change object is deleted, the newest snapshot).
 - The local database against the bucket: no change of this replica in the bucket that the local history lacks (a
   database file restored from a backup), and no row older than a change that has been applied.
 
@@ -121,8 +157,8 @@ While the background thread runs, each push is announced through awsimple `Pub`/
 seconds instead of waiting for the next poll (`poll_s`). This uses SNS, SQS and a DynamoDB table in
 addition to S3, and the credentials need access to them. With `Sync(..., notifications=False)` only S3 is used
 (`s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:ListBucket`, `s3:GetBucketLocation`) and peers are found by
-polling. Without `s3:DeleteObject` syncing works as before, but old snapshots, and what was synced under earlier
-schema versions, stay in the bucket, with a warning.
+polling. Without `s3:DeleteObject` syncing works as before, but old snapshots, old change objects, and what was synced
+under earlier schema versions, stay in the bucket, with a warning.
 
 A replica only gets the notifications published after it has subscribed, which it does in its first run (and
 after `start_over()`, which makes it a new replica). So each run it publishes a notification for itself until one
@@ -183,7 +219,8 @@ The [todo example](example/README.md) turns both into estimated costs.
   `Sync.stop()`, which does not raise. Leaving a `with sync:` block does raise it.
 - `BucketNotFoundError`: the bucket does not exist. dsqlite does not create it.
 - `ReplicaIdConflictError`: two databases share a replica id, because a database file was copied. Call
-  `sync.new_replica_id()` once on the copy.
+  `sync.new_replica_id()` once on the copy, which then pulls everything again as a new replica.
+- `RetiredError`: this replica was retired with `sync.retire()`. It starts over to sync again.
 - A remote change that violates a constraint of the local database (a foreign key, a unique index, a check) does not
   stop the syncing. Nothing of its object is applied; the object waits and is tried again at each sync, the replica
   it is from is in `SyncResult.held`, and a warning is logged. If it only needed a row from another replica it is
@@ -249,8 +286,10 @@ The [todo example](example/README.md) turns both into estimated costs.
   that has one is refused (`TableError`).
 - A table that is left out of `tables` is no longer recorded from then on. Its earlier history stays in the database.
 - Rows that a table already has when `Sync` is first attached (or after `start_over()`) are recorded as there
-  before any synced write. If another replica has synced a row with the same primary key, or deleted it, that wins;
-  rows that only this database has are sent to the others. Their history starts with a stamp of time 0.
+  before any synced write. If another replica has synced a row with the same primary key, or deleted it (and the
+  delete is not forgotten, see Deleted rows), that wins; rows that only this database has are sent to the others.
+  Their history starts with a stamp of time 0, and a second entry of the first sync if the others have begun to
+  forget deletes.
 - Meant for 2 to around 20 replicas, databases up to a few GB and bursty writes, not sustained high write rates.
 - Requires Python 3.12 or later, SQLite 3.33 or later, and a UTF-8 database.
 

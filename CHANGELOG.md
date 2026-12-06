@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+Every computer must run this version: an earlier dsqlite stops with `FormatError` when it reads what this one
+writes (object format 2), because it would not notice that change objects are deleted.
+
+### Added
+
+- `Sync(..., keep_changes_s=...)`, default 30 days. A new snapshot deletes the change objects that it and the
+  snapshot before it include and that are older than that, so a bucket holds two snapshots and the recent changes
+  instead of every write ever made. `None` deletes none, as before. Use the same value on every replica.
+- A replica that has not pulled for half of `keep_changes_s` starts from the newest snapshot again, as a new
+  replica does, so it can still be away for any time. Its own rows, unpushed changes and history stay.
+- A replica forgets that a row was deleted once the delete is older than `keep_changes_s` and every replica has
+  applied it, so deleted rows no longer stay in the local state and in every snapshot for ever. Each replica writes
+  what it has applied to the bucket (`<name>/acks/...`), about once a day. The history keeps the delete.
+- `Sync.retire(replica)` for a replica that will not sync again, which would otherwise keep the others from
+  forgetting deletes, `Sync.peers()` (`Peer`) to see which replicas there are and when each last acked, and
+  `RetiredError`, which a retired replica raises if it syncs.
+
+### Changed
+
+- A snapshot is uploaded and applied in parts of about 8 MB (`<name>/snapshot-parts/...`), so a database need not
+  fit in memory to be uploaded or to start a replica. Snapshots written by earlier versions are still read. A
+  replica that starts from a snapshot applies it a part at a time, no longer in one transaction.
+- `Sync.history(..., full=True)` finds in the bucket what has not been deleted there: the changes of the last
+  `keep_changes_s` at least. The history in the local database is unchanged.
+- `Sync.check()` does not report a change whose object was deleted, if the newest snapshot has it or a later write
+  of its row.
+- A database file that was copied is also detected (`ReplicaIdConflictError`) when it starts from a snapshot that
+  has changes of its replica id beyond what it has pushed.
+- The first sync after the update reads the newest snapshot once on every replica.
+- A replica registers in the bucket at its first sync, no longer at its first push, so one that only reads is
+  known to the others.
+- A database that is new to the bucket pulls before it pushes for the first time. Once replicas have begun to
+  forget deletes, a row it has that the bucket does not know is added as a write of that moment, and its earlier
+  writes that the bucket's state has beaten are kept in its history and not pushed.
+- `Sync.new_replica_id()` makes the copy pull everything again, as a new replica.
+
 ### Fixed
 
 - A replica that had just started for the first time (or started over) missed the notifications of what its peers

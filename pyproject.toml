@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "dsqlite"
-version = "0.3.0"
+version = "0.3.1"
 description = "Row-level last-write-wins sync of a local SQLite database through an S3 bucket"
 readme = "README.md"
 authors = [{ name = "James Abel", email = "j@abel.co" }]

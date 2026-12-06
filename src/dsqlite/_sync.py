@@ -227,7 +227,9 @@ class Sync:
         complete = self._pull(result, registered, seen=new)
         if complete and new:
             clocks = [ack.clock for ack in self._bucket.acks().values()]
-            self._local.reconcile(max(clocks, default=None), started)
+            # The others only forget a delete that is older than keep_changes_s, so nothing younger needs a new stamp.
+            before_ms = None if self._keep_changes_s is None else int((started - self._keep_changes_s) * 1000)
+            self._local.reconcile(max(clocks, default=None), started, before_ms)
             self._push(result)
         elif complete:
             self._local.set_pulled(started)  # everything that was in the bucket then is applied here

@@ -1601,3 +1601,23 @@ def test_no_acks_are_written_and_no_delete_is_forgotten_before_they_are_due(tmp_
     assert keys(bucket, "acks") == []  # a's first is due a day after its first sync, and b writes none
     assert tombstones(a) == tombstones(b) == 1
     assert len(keys(bucket, "replicas")) == 2  # b is registered, although it has written nothing
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_write_of_a_new_database_that_is_younger_than_a_forgotten_delete_can_be_keeps_its_stamp(tmp_path: Path, bucket: str) -> None:
+    a, b = delete_that_all_apply(tmp_path, bucket)
+    for _round in range(2):
+        a.sync.sync()
+        b.sync.sync()
+    assert tombstones(a) == 0 and keys(bucket, "acks")  # the others forget deletes
+    # A database that keeps deletes for an hour, with a row from before it syncs and a write of just now.
+    new = Replica(tmp_path, bucket, "new", SCHEMA, "INSERT INTO files VALUES ('found', 9, 'old')", keep_changes_s=3600.0)
+    new.execute("INSERT INTO files VALUES ('written', 2, NULL)")
+    (written,) = new.sync.history("files", "written")
+    new.sync.sync()
+    assert new.sync.history("files", "written") == [written]  # no delete that is forgotten can be later than it
+    assert len(new.sync.history("files", "found")) == 2  # when the row that was found is from is not known
+    a.sync.sync()
+    (applied,) = a.sync.history("files", "written")
+    assert applied.stamp == written.stamp
+    assert a.rows() == new.rows() == [("found", 9, "old"), ("written", 2, None), ("x", 1, None)]

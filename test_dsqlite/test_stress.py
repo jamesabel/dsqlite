@@ -23,6 +23,7 @@ expects (of the writes made since the database was last cleared, the one with th
 """
 
 import contextlib
+import itertools
 import os
 import random
 import threading
@@ -61,6 +62,7 @@ class Node:
         self.db = make_database(directory, SCHEMA, name=name)
         self.version = 1  # the schema version, which counts the clears: one more for each
         self.writes: list[tuple[int, str, Stamp, Row | None]] = []  # each write: the version it was made under, key, stamp, row
+        self.new = True  # new to the bucket: it has not synced since it was made or started over
         self.sync = self._new_sync()
         self._start()
 
@@ -138,6 +140,7 @@ class Node:
         with self.db.write() as tx:
             tx.execute("DELETE FROM files")
         start_over(self.db)
+        self.new = True
         self.version = version
         self.sync = self._new_sync()
 
@@ -168,7 +171,26 @@ class Node:
         except NewerSchemaError as e:
             self.follow(e)
             result = self.sync.sync()
+        if self.new:
+            self.new = False
+            self._written_again()
         return result.pushed + result.applied + result.superseded + len(result.held)
+
+    def _written_again(self) -> None:
+        """
+        After the first sync of a node that is new to the bucket: what it wrote before, and the bucket did not know,
+        counts as written at that sync if the others may have forgotten a delete of the row (which, with
+        ``keep_changes_s=0``, is at once). dsqlite has recorded that as a second write of the same row, which is
+        the stamp that the log gets.
+        """
+        logged = {stamp for version, _key, stamp, _row in self.writes if version == self.version}
+        again: dict[Stamp, Stamp] = {}
+        for key in {key for version, key, _stamp, _row in self.writes if version == self.version}:
+            local = [change for change in self.sync.history("files", key) if change.origin == "local"]
+            for before, after in itertools.pairwise(local):
+                if before.stamp in logged and after.stamp not in logged and (before.op, before.row) == (after.op, after.row):
+                    again[before.stamp] = after.stamp
+        self.writes = [(version, key, again.get(stamp, stamp) if version == self.version else stamp, row) for version, key, stamp, row in self.writes]
 
     def follow_if_told(self) -> None:
         """If the background thread has ended because of a clear on another node, follow it. Any other fault is the test's failure."""
@@ -198,12 +220,23 @@ def settle(nodes: list[Node]) -> None:
     raise AssertionError("the nodes did not settle")
 
 
+def histories(nodes: list[Node], state: list[Row], want: list[Row]) -> str:
+    """For a failure: every node's history of the rows that are not as expected, and what the node logged that it wrote to them."""
+    lines = []
+    for key in sorted({str(row[0]) for row in set(state) ^ set(want)}):
+        for node in nodes:
+            lines.append(f"{key} on {node.name} (version {node.version}, replica {node.sync.replica[:6]}):")
+            lines += [f"    {change.origin} {change.op} {change.stamp.wall_ms}.{change.stamp.counter} {change.stamp.replica[:6]} {change.row}" for change in node.sync.history("files", key)]
+            lines += [f"    logged: version {version} {stamp.wall_ms}.{stamp.counter} {row}" for version, logged, stamp, row in node.writes if logged == key][-3:]
+    return "\n".join(lines)
+
+
 def verify(nodes: list[Node]) -> None:
     """What must hold once the nodes have settled (see the module's docstring)."""
     states = {node.name: node.rows() for node in nodes}
     want = expected(nodes)
     for name, state in states.items():
-        assert state == want, f"{name} does not have the expected rows:\n{state}\n{want}"
+        assert state == want, f"{name} does not have the expected rows:\n{state}\n{want}\n{histories(nodes, state, want)}"
     for node in nodes:
         result = node.sync.check()
         assert result.ok, f"{node.name}: {[str(issue) for issue in result.issues]}"

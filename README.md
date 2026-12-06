@@ -109,9 +109,11 @@ A retired replica that does sync again raises `RetiredError`. To rejoin, its app
 and syncs as a new replica.
 
 A database that is new to the bucket (a first sync, after `start_over()`, or after `new_replica_id()`) pulls before
-it pushes for the first time. A row it has that the bucket does not know, neither as a row nor as a delete, is
-added to the others as a write of that moment, also if they had once deleted it and have forgotten. So before a
-retired or long unused database rejoins, delete from it what should not come back.
+it pushes for the first time. A row it has from more than `keep_changes_s` ago (or that was there before dsqlite
+recorded its writes) and that the bucket does not know, neither as a row nor as a delete, is added to the others as
+a write of that moment, also if they had once deleted it and have forgotten. So before a retired or long unused
+database rejoins, delete from it what should not come back. What it wrote more recently keeps its stamp: no delete
+that is forgotten can be later.
 
 ## History
 

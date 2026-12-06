@@ -34,7 +34,7 @@ writes (object format 2), because it would not notice that change objects are de
 - A replica registers in the bucket at its first sync, no longer at its first push, so one that only reads is
   known to the others.
 - A database that is new to the bucket pulls before it pushes for the first time. Once replicas have begun to
-  forget deletes, a row it has that the bucket does not know is added as a write of that moment, and its earlier
+  forget deletes, a row it has from more than `keep_changes_s` ago that the bucket does not know is added as a write of that moment, and its earlier
   writes that the bucket's state has beaten are kept in its history and not pushed.
 - `Sync.new_replica_id()` makes the copy pull everything again, as a new replica.
 

@@ -416,28 +416,30 @@ class Local:
             pulled_at, snapshot_applied = tx.execute("SELECT pulled_at, snapshot_applied FROM dsqlite_state").fetchone()
         return (None if pulled_at is None else float(pulled_at)), (None if snapshot_applied is None else str(snapshot_applied))
 
-    def reconcile(self, floor: tuple[int, int] | None, started: float) -> int:
+    def reconcile(self, floor: tuple[int, int] | None, started: float, before_ms: int | None = None) -> int:
         """
         The end of the first pull of a replica that is new to the bucket, which started at ``started``: give a new
         stamp to what this database has that the bucket may have forgotten. Returns how many rows got one.
 
         The others forget that a row was deleted once all of them have applied the delete (drop_tombstones()), and
         no stamp of what they have forgotten is greater than ``floor`` (the time and counter of the greatest clock
-        they have written to the bucket; None if they have written none). A row state here that is no later than
-        that, and that the pull has not given this replica, would be taken by those that have forgotten and
-        refused by those that have not. So it becomes a write of now, which all take: a row that only this database
+        they have written to the bucket; None if they have written none), and each is of before the time
+        ``before_ms``: they only forget deletes that are older than keep_changes_s (None: of any time). A row state
+        here that is no later than the one and from before the other, and that the pull has not given this
+        replica, would be taken by those that have forgotten and refused by those that have not. So it becomes a write of now, which all take: a row that only this database
         has is added to the others, also if they once deleted it.
 
         A local change from up to then that is not its row's state (any more) is never pushed (``unsent``): where
         the delete that beat it is forgotten, it would be taken for a new row.
         """
         touched = 0
+        old = "" if before_ms is None else f" AND wall_ms < {int(before_ms)}"
         with self.db.write() as tx:
             if floor is not None:
                 tx.execute("UPDATE dsqlite_state SET wall_ms = ?1, counter = ?2 WHERE (wall_ms, counter) < (?1, ?2)", floor)
                 for table in self.tables.values():
                     unknown = tx.execute(
-                        f"SELECT r.key, r.deleted, {stamp_columns('r')} FROM dsqlite_row AS r WHERE r.tbl = ? AND (r.wall_ms, r.counter) <= (?, ?) "
+                        f"SELECT r.key, r.deleted, {stamp_columns('r')} FROM dsqlite_row AS r WHERE r.tbl = ? AND (r.wall_ms, r.counter) <= (?, ?){old.replace('wall_ms', 'r.wall_ms')} "
                         "AND NOT EXISTS (SELECT 1 FROM dsqlite_seen AS s WHERE s.tbl = r.tbl AND s.key = r.key)",
                         (table.name, *floor),
                     ).fetchall()
@@ -457,7 +459,7 @@ class Local:
                         touched += 1
                 tx.execute(
                     "UPDATE dsqlite_change AS c SET unsent = 1 WHERE c.origin = 'local' AND c.seq > (SELECT pushed_seq FROM dsqlite_state) AND (c.wall_ms, c.counter) <= (?, ?) "
-                    f"AND NOT EXISTS (SELECT 1 FROM dsqlite_row AS r WHERE r.tbl = c.tbl AND r.key = c.key AND {same_stamp('r', 'c')})",
+                    f"{old.replace('wall_ms', 'c.wall_ms')} AND NOT EXISTS (SELECT 1 FROM dsqlite_row AS r WHERE r.tbl = c.tbl AND r.key = c.key AND {same_stamp('r', 'c')})",
                     floor,
                 )
             tx.execute("DELETE FROM dsqlite_seen")

@@ -3,10 +3,11 @@ A stress test of the syncing: several nodes that write, sync, restart, crash, jo
 random, and whose databases must end up as an oracle says. All tests here are AI-authored (Claude Code), with their
 helpers.
 
-It is not part of the normal test run, and so not of CI: its tests have the marker ``stress``, which pytest.ini's
-``addopts`` deselects. Run it with::
+It is part of a local test run and is skipped in CI (where the environment variable ``CI`` is set, as GitHub Actions
+does): it takes about a minute, and a run is not the same twice. Its tests have the marker ``stress``::
 
-    uv run pytest -m stress
+    uv run pytest -m stress          # it alone
+    uv run pytest -m "not stress"    # everything else
 
 AWS is mocked with moto like in every other test. The environment sets how it runs:
 
@@ -43,6 +44,9 @@ KEYS = 12  # few, so that the nodes write the same rows
 SETTLE_S = 120.0  # how long the nodes may take to agree once they have stopped writing
 
 type Row = tuple[object, ...]
+
+# Every test of this module: marked, and not run in CI.
+pytestmark = [pytest.mark.stress, pytest.mark.skipif(bool(os.environ.get("CI")), reason="the stress test is run locally, not in CI")]
 
 
 class Crash(Exception):
@@ -200,7 +204,6 @@ def verify(nodes: list[Node]) -> None:
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
-@pytest.mark.stress
 def test_stress_nodes_in_turn(tmp_path: Path, bucket: str) -> None:
     print(f"DSQLITE_STRESS_SEED={SEED} DSQLITE_STRESS_S={DURATION_S} DSQLITE_STRESS_NODES={NODES}")
     generator = random.Random(SEED)
@@ -246,7 +249,6 @@ def test_stress_nodes_in_turn(tmp_path: Path, bucket: str) -> None:
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
-@pytest.mark.stress
 def test_stress_nodes_at_once_with_background_threads(tmp_path: Path, bucket: str, thread_failure_expected: None) -> None:
     print(f"DSQLITE_STRESS_SEED={SEED} DSQLITE_STRESS_S={DURATION_S} DSQLITE_STRESS_NODES={NODES}")
     nodes = [Node(tmp_path, bucket, f"n{number}", background=True) for number in range(NODES)]

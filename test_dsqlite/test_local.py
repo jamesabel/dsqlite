@@ -352,14 +352,26 @@ def test_replace_triggers_are_only_on_tables_with_unique_indexes_and_follow_them
     execute(db, "CREATE UNIQUE INDEX users_email ON users (email)")
     Local(db, ["users"])
     assert set(trigger_tables(db)) == plain | replace
-    execute(
-        db,
-        "DROP INDEX users_email",
-        "CREATE UNIQUE INDEX users_partial ON users (email) WHERE email IS NOT NULL",  # not covered
-        "CREATE UNIQUE INDEX users_expression ON users (lower(email))",  # not covered
-    )
+    execute(db, "DROP INDEX users_email", "CREATE INDEX users_plain ON users (email)")  # an index that is not unique replaces nothing
     Local(db, ["users"])
     assert set(trigger_tables(db)) == plain
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+@pytest.mark.parametrize(
+    ("index", "kind"),
+    [
+        ("CREATE UNIQUE INDEX users_partial ON users (email) WHERE email IS NOT NULL", "partial"),
+        ("CREATE UNIQUE INDEX users_expression ON users (lower(email))", "on an expression"),
+    ],
+)
+def test_a_table_with_a_unique_index_that_is_partial_or_on_an_expression_is_refused(tmp_path: Path, index: str, kind: str) -> None:
+    db = make_database(tmp_path, "CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT)", index, name="users")
+    with pytest.raises(TableError, match=f"unique index that is {kind}"):
+        Local(db, ["users"])
+    assert trigger_tables(db) == {}  # nothing was installed
+    execute(db, f"DROP INDEX {index.split()[3]}", "CREATE INDEX users_email ON users (lower(email)) WHERE email IS NOT NULL")
+    Local(db, ["users"])  # the same index, not unique, is no obstacle
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.

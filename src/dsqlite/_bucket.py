@@ -5,7 +5,8 @@ The bucket: object layout, the wire format, and write-once puts.
     <name>/changes/<replica id>/<first seq>.json.gz     one per push, named by the seq of its first change
     <name>/snapshots/<time ns>-<replica id>.json.gz     full state, for starting a new replica
 
-Every object is written once and never changed or deleted.
+Every object is written once and never changed. Nothing is deleted but old snapshots: the newest KEPT_SNAPSHOTS stay
+(see Bucket.delete_old_snapshots()), and every registration and change object, so the bucket holds the full history.
 
 An object is gzipped JSON: ``format`` (FORMAT), ``kind`` ("replica", "changes" or "snapshot"), ``replica`` (the
 replica that wrote it) and what the kind needs. A change in it is the dict of to_wire().
@@ -13,16 +14,25 @@ replica that wrote it) and what the kind needs. A change in it is the dict of to
 
 import gzip
 import json
+import logging
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
-from awsimple import S3Access, S3ObjectAlreadyExists, S3RequestTier
+from awsimple import BucketNotFound, S3Access, S3ObjectAlreadyExists, S3RequestTier
+from botocore.exceptions import ClientError
 
 from ._types import Change, DSQLiteError, Stamp, Stored, Usage
 
 FORMAT = 1
 SUFFIX = ".json.gz"
+# A new replica reads only the newest snapshot. The one before it is kept for a replica that is reading it when the
+# next is uploaded.
+KEPT_SNAPSHOTS = 2
+
+log = logging.getLogger("dsqlite")
 
 
 class ReplicaIdConflictError(DSQLiteError):
@@ -30,6 +40,10 @@ class ReplicaIdConflictError(DSQLiteError):
     The bucket already holds a different object under this replica's id. Two databases are using one replica id,
     which happens when a database file is copied: call Sync.new_replica_id() on the copy.
     """
+
+
+class BucketNotFoundError(DSQLiteError):
+    """The S3 bucket does not exist. dsqlite does not create it: the application or its user does."""
 
 
 class FormatError(DSQLiteError):
@@ -124,6 +138,18 @@ class Bucket:
                 self._accesses.append(s3)
         return s3
 
+    @contextmanager
+    def _found(self) -> Iterator[None]:
+        """Around a request: S3 saying that the bucket does not exist, which a listing and a write say differently, is a BucketNotFoundError."""
+        try:
+            yield
+        except BucketNotFound as e:  # awsimple, from a listing
+            raise BucketNotFoundError(f'the S3 bucket "{self._bucket}" does not exist') from e
+        except ClientError as e:  # S3 itself, from a read or a write
+            if e.response.get("Error", {}).get("Code") != "NoSuchBucket":
+                raise
+            raise BucketNotFoundError(f'the S3 bucket "{self._bucket}" does not exist') from e
+
     # keys
 
     def _prefix(self, kind: str) -> str:
@@ -138,13 +164,21 @@ class Bucket:
 
     def _get(self, key: str) -> dict[str, Any]:
         """The payload of an object."""
-        return load(self.s3.read_bytes(key))
+        with self._found():
+            return load(self.s3.read_bytes(key))
+
+    def _keys(self, prefix: str, **listing: str) -> list[str]:
+        """The keys that start with a prefix, in order (``listing``: awsimple's ``start_after``)."""
+        with self._found():
+            keys: list[str] = self.s3.keys(prefix, **listing)
+        return keys
 
     def _put_once(self, key: str, payload: dict[str, Any]) -> None:
         """Write an object that must not exist yet, or must already hold exactly this payload (a repeated push)."""
         data = dump(payload)
         try:
-            self.s3.write_bytes(data, key, overwrite=False)
+            with self._found():
+                self.s3.write_bytes(data, key, overwrite=False)
         except S3ObjectAlreadyExists:
             if self._get(key) != load(data):
                 raise ReplicaIdConflictError(f"s3://{self._bucket}/{key} already exists with different content") from None
@@ -160,7 +194,7 @@ class Bucket:
     def replicas(self) -> list[str]:
         """The ids of the replicas that have registered."""
         prefix = self._prefix("replicas")
-        return [key.removeprefix(prefix).removesuffix(SUFFIX) for key in self.s3.keys(prefix)]
+        return [key.removeprefix(prefix).removesuffix(SUFFIX) for key in self._keys(prefix)]
 
     # changes
 
@@ -174,8 +208,7 @@ class Bucket:
 
     def changes_after(self, replica: str, last_seq: int) -> list[str]:
         """The keys of a replica's change objects that start after a seq, in order."""
-        keys: list[str] = self.s3.keys(f"{self._prefix('changes')}{replica}/", start_after=self._changes_key(replica, last_seq))
-        return keys
+        return self._keys(f"{self._prefix('changes')}{replica}/", start_after=self._changes_key(replica, last_seq))
 
     def get_changes(self, key: str) -> tuple[list[Change], int]:
         """The changes of a change object, and the seq of its last one."""
@@ -193,9 +226,29 @@ class Bucket:
         self._put_once(key, _payload("snapshot", replica, changes, positions=positions))
         return key
 
+    def delete_old_snapshots(self) -> int:
+        """
+        Delete the snapshots but the newest KEPT_SNAPSHOTS, which nothing reads any more: each is a copy of the whole
+        database, so they are most of what the bucket would otherwise grow by. Returns how many were deleted.
+
+        Credentials that may not delete (no ``s3:DeleteObject``) are not a fault of the syncing: it is a warning,
+        the snapshots stay, and nothing is deleted.
+        """
+        old = self._keys(self._prefix("snapshots"))[:-KEPT_SNAPSHOTS]
+        try:
+            for key in old:
+                with self._found():
+                    self.s3.delete_object(key)
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") != "AccessDenied":
+                raise
+            log.warning(f"old snapshots in s3://{self._bucket}/{self._prefix('snapshots')} were not deleted, AWS does not allow these credentials to (s3:DeleteObject): {e}")
+            return 0
+        return len(old)
+
     def latest_snapshot(self) -> tuple[list[Change], dict[str, int]] | None:
         """The changes and positions of the newest snapshot (see put_snapshot()), or None if there is no snapshot."""
-        keys = self.s3.keys(self._prefix("snapshots"))
+        keys = self._keys(self._prefix("snapshots"))
         if not keys:
             return None
         payload = self._get(keys[-1])
@@ -205,7 +258,8 @@ class Bucket:
 
     def stored(self) -> Stored:
         """What this database holds in the bucket (see Stored). It lists the database's objects: a request per 1000 of them."""
-        objects = self.s3.list_objects(f"{self._name}/")
+        with self._found():
+            objects = self.s3.list_objects(f"{self._name}/")
         return Stored(objects=len(objects), size=sum(listed.size for listed in objects.values()))
 
     def usage(self) -> Usage:

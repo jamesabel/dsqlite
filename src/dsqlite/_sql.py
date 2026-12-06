@@ -16,7 +16,7 @@ A row that SQLite deletes to make room for another (INSERT OR REPLACE, UPDATE OR
 row has the unique values of a different row) fires no delete trigger. Those deletes are captured by a pair of
 triggers per table that has unique indexes besides its primary key: before the write, the rows it would replace are
 noted in ``dsqlite_replaced``; after it, which is only reached if the write happened, they are recorded as deleted.
-Unique indexes that are partial or on an expression are not covered.
+A unique index that is partial or on an expression can not be covered so, and a table that has one is refused.
 """
 
 import sqlite3
@@ -323,15 +323,18 @@ def read_table(tx: Transaction, name: str) -> Table:
 
 def _unique_indexes(tx: Transaction, name: str) -> tuple[tuple[tuple[str, str], ...], ...]:
     """
-    The unique indexes of a table besides its primary key, each as its (column, collation) pairs. A partial index
-    and an index on an expression are left out: what they make unique can not be told from their columns.
+    The unique indexes of a table besides its primary key, each as its (column, collation) pairs. A unique index that
+    is partial or on an expression is refused: which rows a write replaces through it can not be told from its
+    columns, so a row that a REPLACE deletes through it would not be recorded as deleted.
     """
     indexes = []
     for row in tx.execute(f"PRAGMA index_list({quote_identifier(name)})").fetchall():  # (seq, name, unique, origin, partial)
-        if row[2] and row[3] != "pk" and not row[4]:
+        if row[2] and row[3] != "pk":
             keys = [key for key in tx.execute(f"PRAGMA index_xinfo({quote_identifier(row[1])})").fetchall() if key[5]]  # (seqno, cid, name, desc, collation, is a key column)
-            if all(key[2] is not None for key in keys):
-                indexes.append(tuple((str(key[2]), str(key[4])) for key in keys))
+            if row[4] or any(key[2] is None for key in keys):
+                kind = "partial" if row[4] else "on an expression"
+                raise TableError(f'table "{name}" has a unique index that is {kind} ("{row[1]}"): a row replaced through it could not be recorded as deleted')
+            indexes.append(tuple((str(key[2]), str(key[4])) for key in keys))
     return tuple(sorted(indexes))
 
 

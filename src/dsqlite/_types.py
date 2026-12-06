@@ -53,6 +53,15 @@ class SyncResult:
 
 
 @dataclass(frozen=True)
+class SyncEvent:
+    """One sync cycle of the background thread that reached the bucket, as given to a Sync's ``on_sync``."""
+
+    when: float  # when the cycle ended (time.time())
+    trigger: Trigger  # what made the background thread run it
+    result: SyncResult  # what it did: nothing pushed, applied or superseded if it found no change
+
+
+@dataclass(frozen=True)
 class SyncStatus:
     """How the background syncing of a Sync is doing (Sync.status), for showing to a user."""
 

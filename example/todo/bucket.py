@@ -1,21 +1,14 @@
-"""The S3 bucket: recognizing that it does not exist, and creating it."""
+"""The S3 bucket: creating it when syncing has found that it does not exist (dsqlite's BucketNotFoundError)."""
 
 import logging
 
-from awsimple import BucketNotFound, S3Access, S3BucketAlreadyExistsNotOwnedByYou
+from awsimple import S3Access, S3BucketAlreadyExistsNotOwnedByYou
 from botocore.exceptions import BotoCoreError, ClientError
 
 from .constants import APPLICATION_NAME
 from .preferences import TodoPreferences
 
 log = logging.getLogger(APPLICATION_NAME)
-
-
-def bucket_is_missing(failure: Exception) -> bool:
-    """True if this exception, which ended syncing, says that the bucket does not exist."""
-    if isinstance(failure, BucketNotFound):  # from listing the bucket
-        return True
-    return isinstance(failure, ClientError) and failure.response.get("Error", {}).get("Code") == "NoSuchBucket"  # from writing to it
 
 
 def create_bucket(preferences: TodoPreferences) -> str | None:

@@ -148,7 +148,8 @@ class HistoryDialog(QDialog):
 
     def _cells(self, change: Change) -> tuple[str, ...]:
         """One write as a row of the table."""
-        when = day_and_time(change.stamp.wall_ms / 1000)
+        # An item that was in the table before its writes were recorded (after starting over) has no time of writing.
+        when = day_and_time(change.stamp.wall_ms / 1000) if change.stamp.wall_ms else "before syncing"
         writer = "this computer" if change.stamp.replica == self._sync.replica else change.stamp.replica[:8]
         state = change.row or {}
         return when, writer, "deleted" if change.row is None else "written", state.get("title", ""), state.get("assignee", ""), day_and_time(state.get("finished"))

@@ -2,13 +2,16 @@
 
 import logging
 
+from awsimple import AWSimpleException
+from botocore.exceptions import BotoCoreError, ClientError
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QBrush, QCloseEvent, QColor, QIcon, QPalette
 from PySide6.QtWidgets import QAbstractItemView, QDialog, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget
 
-from dsqlite import BucketNotFoundError, Sync, Usage
+from dsqlite import BucketNotFoundError, DSQLiteError, SchemaMismatchError, Sync, Usage
 
 from .bucket import create_bucket
+from .check import DatabaseCheck, check_summary, check_text
 from .constants import APPLICATION_NAME, APPLICATION_TITLE, SYNC_STOPPED
 from .dialogs import HistoryDialog, ItemDialog, PreferencesDialog
 from .log_tab import SyncLogTab
@@ -47,6 +50,7 @@ class TodoWindow(QMainWindow):
         self._shown: list[tuple[str, ...]] = []  # the texts of the table's rows, as last filled
         self._selected_id: str | None = None  # the id of the selected item, whose box is checked
         self._failure_shown = False
+        self._check: DatabaseCheck | None = None  # the check of the database that is being made, if one is
         self._usage_of_closed_sessions = Usage()
         self.setWindowTitle(APPLICATION_TITLE)
         self.setWindowIcon(icon)
@@ -94,6 +98,8 @@ class TodoWindow(QMainWindow):
             ("Delete", self.delete, True),
             ("History", self.history, True),
             ("Sync", self.sync_now, False),
+            ("DB check", self.check_database, False),
+            ("Clear", self.clear, False),
             ("Preferences", self.preferences, False),
         ):
             button = QPushButton(label)
@@ -104,6 +110,11 @@ class TodoWindow(QMainWindow):
             if action == self.sync_now:
                 button.setToolTip("Sync with the other computers now, instead of at the next poll")
                 self._sync_button = button
+            if action == self.check_database:
+                button.setToolTip("Check that this computer's database and the bucket are consistent")
+                self._check_button = button
+            if action == self.clear:
+                button.setToolTip("Delete the entire list, on every computer")
         buttons.addStretch()
         tab = QWidget()
         layout = QVBoxLayout(tab)
@@ -138,7 +149,8 @@ class TodoWindow(QMainWindow):
 
     def _restart_session(self) -> None:
         """Close the session and open one from the preferences as they are now."""
-        self._usage_of_closed_sessions += self._sync.usage
+        self._drop_check()
+        self._usage_of_closed_sessions += self._session.usage
         self._session.close()
         self._session = Session(self._preferences)
         self._failure_shown = False
@@ -148,11 +160,12 @@ class TodoWindow(QMainWindow):
         """Stop refreshing and syncing, and close the database: the application is ending."""
         self.save_layout()
         self._timer.stop()
+        self._drop_check()
         self._session.close()
 
     def usage(self) -> Usage:
         """What the syncing has used of S3 since the application was started."""
-        return self._usage_of_closed_sessions + self._sync.usage
+        return self._usage_of_closed_sessions + self._session.usage
 
     def _offer_to_create_bucket(self) -> None:
         """Syncing has stopped because the bucket does not exist: create it if the user wants that, and start syncing again."""
@@ -179,16 +192,65 @@ class TodoWindow(QMainWindow):
         if isinstance(failure, BucketNotFoundError):
             self._offer_to_create_bucket()
             return self._sync.failure is None
+        if isinstance(failure, SchemaMismatchError):
+            return self._follow()
         log.warning(f"syncing has stopped: {failure!r}")
         QMessageBox.critical(self, APPLICATION_TITLE, f"{SYNC_STOPPED}\n\n{failure!r}")
         return False
 
+    def _follow(self) -> bool:
+        """
+        Syncing has stopped because the bucket has another version of the list than this computer: the list was
+        cleared, on another computer or on this one (see Session.follow()). Returns True if syncing was started again.
+        """
+        self._drop_check()
+        try:
+            cleared = self._session.follow()
+        except (BotoCoreError, ClientError, AWSimpleException, DSQLiteError) as e:
+            log.warning(f"syncing has stopped: {e!r}")
+            QMessageBox.critical(self, APPLICATION_TITLE, f"{SYNC_STOPPED}\n\n{e!r}")
+            return False
+        self._failure_shown = False
+        if cleared:
+            log.warning("the list was cleared on another computer")
+            self._session.log.note("cleared", "Every item was deleted on this computer too")
+            QMessageBox.information(self, APPLICATION_TITLE, "The list was cleared on another computer, so it has been cleared on this one too.")
+        self.refresh()
+        return True
+
+    # the check of the database
+
+    def check_database(self) -> None:
+        """Check that the local database and the bucket are consistent. The check is made in the background, and refresh() shows what it found."""
+        if self._check is None:
+            self._check = DatabaseCheck(self._sync)
+            self._check.start()
+            self._check_button.setEnabled(False)
+
+    def _show_check(self) -> None:
+        """Tell the user what the check of the database found, if one has just been made."""
+        check = self._check
+        if check is not None and not check.is_alive() and check.result is not None:
+            self._check = None
+            self._check_button.setEnabled(True)
+            self._session.log.note("check", check_summary(check.result, check.problem))
+            show = QMessageBox.information if check.result.ok else QMessageBox.warning
+            show(self, APPLICATION_TITLE, check_text(check.result, check.problem))
+
+    def _drop_check(self) -> None:
+        """Wait for a check that is being made, and forget it: the sync that it checks is about to be replaced."""
+        if self._check is not None:
+            self._check.join()
+            self._check = None
+            self._check_button.setEnabled(True)
+
     # the list
 
     def refresh(self) -> None:
-        """Show the local table, the usage and the sync log as they are now, and a failure of the syncing if there is a new one."""
+        """Show the local table, the usage and the sync log as they are now, what a check found, and a failure of the syncing if there is a new one."""
         if self._show_failure():
             return
+        self._show_check()
         self._location.setText(f"s3://{self._preferences.bucket}/{self._preferences.list_name}, this computer is replica {self._sync.replica[:8]}")
         self._sync_status.setText(status_text(self._sync.status))
         self._sync_button.setEnabled(self._sync.failure is None)  # there is nothing to ask of syncing that has stopped
@@ -298,6 +360,22 @@ class TodoWindow(QMainWindow):
         if item is not None:
             self._store.delete(item.id)
             self.refresh()
+
+    def clear(self) -> None:
+        """Delete the entire list, on every computer, if the user is sure."""
+        question = "Delete the entire list?\n\nEvery item is deleted, on every computer, with its history. This can not be undone."
+        if QMessageBox.question(self, APPLICATION_TITLE, question) != QMessageBox.StandardButton.Yes:
+            return
+        self._drop_check()
+        try:
+            self._session.clear()
+            self._session.log.note("clear", "Every item was deleted, on this computer and in the bucket")
+        except (BotoCoreError, ClientError, AWSimpleException, DSQLiteError) as e:
+            log.warning(f"the list was not cleared: {e!r}")
+            self._session.log.note("clear", f"The list was not cleared: {e!r}")
+            QMessageBox.warning(self, APPLICATION_TITLE, f"The list was not cleared.\n\n{e!r}")
+        self._failure_shown = False
+        self.refresh()
 
     def sync_now(self) -> None:
         """Sync now, instead of at the next poll. The syncing itself stays in the background, so the window does not wait for it."""

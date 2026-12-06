@@ -89,9 +89,30 @@ how many changes of items it sent and received. A sync that found nothing to sen
 "Received but outdated" counts changes from other computers that were not applied, because this computer had a newer
 change of the same item.
 
+A check of the database (**DB check**) and a clearing of the list (**Clear**, on this computer or on another) are
+listed too, each with its result in the last column: what the check found, or how the clearing went.
+
 dsqlite reports each background sync to the function given as `Sync(..., on_sync=...)`. The application keeps the
 ones that moved data in a table of the local database that is not synced, so each computer has its own log, which is
 still there the next time the application starts. It keeps the newest 500.
+
+## DB check
+
+The **DB check** button checks that this computer's database and the bucket are consistent, with dsqlite's
+`Sync.check()`: the database file itself, every item against what dsqlite has recorded of it, and what this
+computer and the bucket have of each other. The check runs in the background, and a message shows what it found.
+If the bucket can not be reached, the database is checked alone and the message says so.
+
+## Clear
+
+The **Clear** button deletes the entire list, after asking: every item, on every computer, with its history and
+everything the bucket holds of the list. dsqlite's way of throwing everything away is a schema change, and the
+schema does not have to be another one for it: the application gives the list its next version, starts over
+(`dsqlite.start_over()`) with an empty table, and calls `Sync.change_schema()`, which writes the new version to the
+bucket and deletes all that was synced before (`Session.clear()` in `session.py`). The other computers' syncing
+stops at its next sync because the bucket has a newer version (`SchemaMismatchError`); each then clears its own list,
+starts over as that version and says that the list was cleared on another computer (`Session.follow()`). The version
+is kept in a table of the local database that is not synced.
 
 ## Logging
 
@@ -115,9 +136,10 @@ The application is the package `example/todo`:
 | `logs.py` | Logging with Balsa |
 | `instance.py` | `SingleInstance`: one running instance per user of a computer |
 | `storage.py` | `StorageMeter`: what the list holds in the bucket, measured in the background |
+| `check.py` | `DatabaseCheck`: the check of the database and the bucket, made in the background, and what it found in words |
 | `status.py` | The sync status line: how the syncing is doing, in words |
 | `usage.py` | The AWS usage and storage as rows of numbers, sizes and estimated costs |
-| `sync_log.py` | `SyncLog`: the syncs that moved data, kept in a local table |
+| `sync_log.py` | `SyncLog`: the syncs that moved data, and the checks and clearings, kept in a local table |
 | `widgets.py` | What the user interface shares: a read-only table, a form dialog, and saving and restoring positions and column widths |
 | `dialogs.py`, `usage_tab.py`, `log_tab.py`, `window.py` | The user interface |
 | `app.py`, `__main__.py` | The application and its system tray icon |
@@ -132,6 +154,7 @@ The application is the package `example/todo`:
   to select it; uncheck the box to select nothing. **Edit**, **Finish / reopen**, **Delete** and **History** act
   on the selected item, and are disabled while none is selected.
 - **Sync** syncs now instead of at the next poll. It is disabled while syncing has stopped.
+- **DB check** checks the database and the bucket against each other, and **Clear** deletes the entire list (see above).
 - **History** lists every recorded write of the selected item, from any computer, and restores an earlier state.
 - If two computers edit the same item, the later edit wins as a whole row.
 - `TodoPreferences` is a `pref.Pref` subclass: assigning to an attribute writes it to the preferences database.

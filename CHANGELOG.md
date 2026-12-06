@@ -4,6 +4,23 @@
 
 ### Added
 
+- The bucket holds the one schema of a database's synced tables. The first replica to sync writes it, every other
+  compares its own with it before pushing or pulling, and `Sync.global_schema()` reads it.
+- `Sync(..., schema_version=...)`: the application's version of that schema. A schema change is the next version;
+  its replicas sync apart from the earlier ones (under `<name>/v<version>/` in the bucket), and a replica of an
+  earlier version raises `SchemaMismatchError` at its next sync.
+- `Sync.change_schema()`: the one way a schema change reaches the bucket. It writes this `Sync`'s schema there as
+  its version and deletes what was synced under the earlier ones. A sync never does that: with a version that the
+  bucket does not have it raises `SchemaMismatchError`.
+- A schema change deletes everything that was synced under the earlier versions from the bucket (their
+  registrations, change objects, snapshots and schemas): it is useless from then on.
+- A replica that is syncing while another changes the schema, and finds an object it had listed deleted, raises
+  `SchemaMismatchError` like any replica of an earlier version, not S3's error for the missing object.
+- `Sync.check()`: a scan and consistency check of the local database and the bucket, in both directions, for an
+  application to call. It returns a `CheckResult` with a `CheckIssue` for each kind of inconsistency, and changes
+  nothing. dsqlite does not run it by itself.
+- The todo example has a **DB check** button, which shows what `Sync.check()` finds, and a **Clear** button, which
+  deletes the entire list on every computer with `Sync.change_schema()`.
 - `start_over(db)`: removes everything dsqlite keeps in a database, so that the next `Sync` starts from scratch.
   It is how an application changes the schema of its synced tables or moves a database to another bucket or name.
 - `TargetChangedError`: a `Sync` is created on a database that has synced with another bucket or name.
@@ -14,9 +31,17 @@
   ends the background thread. Its object waits (`SyncResult.held`, and a warning) and is tried again at each sync;
   the other replicas' changes are applied meanwhile, and it is applied in the same sync if it only needed one of
   those.
-- A change of another schema raises `SchemaMismatchError` and is no longer held: a schema change needs a new start
-  (`start_over()`), and dsqlite takes no other part in a migration. `SyncResult.held` now names the replicas whose
-  changes wait for a local constraint.
+- A replica whose schema is not the bucket's raises `SchemaMismatchError` before it pushes or pulls, so it can not
+  write changes that the others can not apply. Changes of another schema are no longer held: a schema change needs
+  a new version and a new start (`start_over()`), and dsqlite takes no other part in a migration.
+  `SyncResult.held` now names the replicas whose changes wait for a local constraint.
+- Each sync makes one more listing request, for the schema versions.
+- Rows that a table already has when a `Sync` is first created on it are recorded as there before any synced write
+  (a stamp of time 0), not as written at that moment. A replica that joins with rows of its own no longer
+  overwrites what the others have synced since: their state of a row wins, and rows only it has are added.
+- `Sync.snapshot()` checks the schema first, like `Sync.sync()`.
+- A row that was deleted and then written again while dsqlite's triggers were not on its table (the table was
+  left out of `tables` for a while) is recorded as written when the triggers return, and syncs. It was left out.
 - One replica's snapshot serves them all: a replica whose snapshot is due uploads none if another has uploaded one
   since it started counting, and replicas differ by up to a quarter of `snapshot_every` in when theirs is due.
   Every replica used to upload its own.

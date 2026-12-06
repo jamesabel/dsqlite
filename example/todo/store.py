@@ -67,6 +67,11 @@ class TodoStore:
         with self._db.write() as tx:
             tx.execute("UPDATE todo SET finished = ?, modified = ? WHERE id = ?", (modified if finished else None, modified, item_id))
 
+    def clear(self) -> None:
+        """Delete every item."""
+        with self._db.write() as tx:
+            tx.execute("DELETE FROM todo")
+
     def delete(self, item_id: str) -> None:
         """Delete an item."""
         with self._db.write() as tx:

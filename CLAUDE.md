@@ -22,6 +22,7 @@ at `../msqlite` and `../awsimple`):
 uv sync --no-build                 # wheels only; the venv must be a released Python (see below)
 uv run pytest                      # all tests, AWS mocked with moto
 uv run pytest test_dsqlite/test_sync.py::test_a_write_reaches_the_other_replica
+uv run pytest -m stress            # the stress test, not part of the normal run or CI (see below)
 uv run ruff check src test_dsqlite example
 uv run ruff format src test_dsqlite example
 uv run mypy                        # strict, src/dsqlite only
@@ -33,6 +34,11 @@ uv run --group example python -m example.todo   # the PySide6 todo list example,
   fails any test that produces an error-level log record.
 - What the test modules share is in `test_dsqlite/helpers.py` (`make_database()`, whose databases an autouse fixture
   closes, `execute()`, `rows()`, `wait_for()`, `client_error()`, `offline_error()`) and `conftest.py` (fixtures).
+- The stress test (`test_dsqlite/test_stress.py`, marker `stress`, deselected by `addopts` in `pytest.ini`) is run
+  by hand: nodes that write, sync, restart, crash in a push, join late and clear the database at random, in turn
+  and at once with background threads, checked against an oracle and `Sync.check()`. `DSQLITE_STRESS_S` is the
+  seconds each of its two tests runs (default 30), `DSQLITE_STRESS_SEED` repeats a run's operations (a run prints
+  its seed), `DSQLITE_STRESS_NODES` the number of nodes (default 5). Run it after a change to the syncing.
 - mypy's compiled extension crashes on import under a pre-release interpreter. If `uv run mypy` exits with an access
   violation, check `uv run python -VV` and recreate the venv on a released Python
   (`uv venv --clear --python <path to python 3.15.x>`).
@@ -149,6 +155,12 @@ dsqlite's tables live in the application's database, created by `db.migrate(MIGR
   `Session.follow()` is what a computer does when its sync stops with `SchemaMismatchError`.
 - A push made before the notifications have started (the first of a run) is published once they have
   (`_Worker._unpublished`).
+- **A replica proves that it is listening with a notification of its own** (`_Worker._hello()`, `_listening`).
+  awsimple's `Sub` subscribes on its own thread and nothing says when it has, and SNS keeps nothing for a queue
+  that is not subscribed yet. So the worker publishes `{"replica": own id}` (no `key`) from `_wait()`, with a
+  doubling delay, until one comes back; that wakes it for one more sync with the trigger `"start"`. Peers ignore
+  a notification without a `key`. Tests of notifications must not assume that a replica that has just started
+  hears a push: wait for the row, which this makes arrive.
 - `_Worker._cycle()` calls the application's `on_sync` after its handlers for AWS being away, not inside them: an
   exception of the application's function must end the thread, not be taken for AWS's.
 

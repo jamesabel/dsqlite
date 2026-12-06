@@ -39,6 +39,12 @@ log = logging.getLogger("dsqlite")
 _TRANSIENT_CODES = frozenset({"ExpiredToken", "ExpiredTokenException", "RequestExpired", "RequestLimitExceeded", "RequestTimeout", "SlowDown", "Throttling", "ThrottlingException"})
 
 
+# A replica asks for its own notification until one arrives (see _Worker._hello()): at first after this many seconds,
+# then after twice as long each time, and no more once the wait would be longer than the second number.
+_HELLO_FIRST_S = 0.25
+_HELLO_LAST_S = 60.0
+
+
 def _is_transient(error: ClientError) -> bool:
     """True if AWS refused a request for a reason that passes, so that the request is worth making again later."""
     status = int(error.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0))
@@ -588,6 +594,9 @@ class _Worker(threading.Thread):
         self._failure: Exception | None = None
         self._unpublished: list[str] = []  # the keys pushed that the peers have not been told of, because the notifications had not started
         self._publishing = threading.Lock()  # guards it: the application's thread pushes too, if it calls Sync.sync()
+        self._listening = False  # a notification of this replica's own has arrived: the peers' do too from here on
+        self._hello_s = _HELLO_FIRST_S  # how long to wait for the notification asked for before asking again
+        self._hello_at = 0.0  # when to ask again (time.monotonic())
         # for Sync.status
         self._syncing = False  # in a cycle
         self._last_synced: float | None = None  # when the last cycle that reached the bucket ended
@@ -658,9 +667,37 @@ class _Worker(threading.Thread):
         self._wake.set()
 
     def _on_message(self, message: dict[str, Any]) -> None:
-        """A notification has arrived (on the subscriber's thread): wake the thread if another replica sent it."""
+        """
+        A notification has arrived (on the subscriber's thread): wake the thread if another replica has pushed.
+
+        The first of this replica's own says that its notifications arrive from here on, which wakes the thread too:
+        what the peers pushed before that, they told a replica that was not listening yet (see _hello()).
+        """
         if message.get("replica") != self._sync.replica:
-            self.wake("notification")
+            if "key" in message:  # a push, not a peer asking for its own notification
+                self.wake("notification")
+        elif not self._listening:
+            self._listening = True
+            self.wake("start")
+
+    def _hello(self) -> None:
+        """
+        Publish a notification for this replica itself, until one has arrived.
+
+        A subscriber only gets what is published after it has subscribed, which a replica does in its first run
+        (awsimple's Sub, on a thread of its own), and nothing says when that is done. So what a peer pushed in the
+        meantime would only be found at the next poll. A notification of its own that arrives is the proof that the
+        peers' arrive too, and the sync it causes finds what they pushed before. One that does not arrive was
+        published too early, so it is asked for again, less and less often, and after about two minutes no more:
+        the polling finds the changes then, as it does without notifications.
+        """
+        if self._pub is None or self._sub is None or self._listening or self._hello_s > _HELLO_LAST_S or time.monotonic() < self._hello_at:
+            return
+        self._pub.publish({"replica": self._sync.replica})
+        self._hello_at = time.monotonic() + self._hello_s
+        self._hello_s *= 2
+        if self._hello_s > _HELLO_LAST_S:
+            log.warning("no notification of this replica's own has arrived, so those of its peers may not either: their changes are found by polling")
 
     def publish(self, key: str) -> None:
         """Tell the other replicas that this one has pushed the object ``key``: now, or once the notifications have started."""
@@ -683,6 +720,7 @@ class _Worker(threading.Thread):
         self._trigger = "poll"  # unless something ends the wait before the interval has passed
         # The interval is read each time round: the application can change it (Sync.poll_s) during the wait.
         while not self._stop_event.is_set() and (left := started + self._sync.poll_s - time.monotonic()) > 0:
+            self._hello()
             if self._wake.wait(min(self._sync._local_poll_s, left)):
                 self._wake.clear()
                 self._trigger = self._wake_trigger

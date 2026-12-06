@@ -245,7 +245,7 @@ def test_snapshot_holds_the_current_state_of_every_row(tmp_path: Path) -> None:
     local.apply([remote("r", 10**14, 7)], {"peer": 3})
     changes, positions = local.snapshot()
     assert [(change.pk, change.op, change.row and change.row["size"]) for change in changes] == [(("a",), "put", 2), (("gone",), "delete", None), (("r",), "put", 7)]
-    assert positions == {"peer": 3, local.replica: 0}
+    assert positions == {"peer": 3}  # and none of its own: it has pushed nothing
 
     other_db, other = make(tmp_path, "b")
     other.apply(changes, positions)

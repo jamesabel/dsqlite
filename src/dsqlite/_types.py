@@ -5,8 +5,9 @@ from typing import Any, Literal, Self
 
 type Op = Literal["put", "delete"]
 type Origin = Literal["local", "remote"]
-# What made the background thread sync: its start, the poll interval passing, a peer's notification, a local change to
-# push, or the application asking (Sync.wake()).
+# What made the background thread sync: its start (and once more when its notifications have started to arrive, for
+# what the peers pushed until then), the poll interval passing, a peer's notification, a local change to push, or the
+# application asking (Sync.wake()).
 type Trigger = Literal["start", "poll", "notification", "local", "manual"]
 
 

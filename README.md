@@ -124,6 +124,11 @@ addition to S3, and the credentials need access to them. With `Sync(..., notific
 polling. Without `s3:DeleteObject` syncing works as before, but old snapshots, and what was synced under earlier
 schema versions, stay in the bucket, with a warning.
 
+A replica only gets the notifications published after it has subscribed, which it does in its first run (and
+after `start_over()`, which makes it a new replica). So each run it publishes a notification for itself until one
+arrives, and then syncs once more (as a second `start`): that finds what the peers pushed before it was listening,
+which would otherwise wait for the next poll.
+
 Credentials come from the usual AWS configuration, or pass `profile_name`, `aws_access_key_id`,
 `aws_secret_access_key` and `region_name`.
 

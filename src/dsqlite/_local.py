@@ -343,12 +343,15 @@ class Local:
     def snapshot(self) -> tuple[list[Change], dict[str, int]]:
         """
         A consistent view of every synced row's current state (including tombstones), with the position in each
-        replica's changes that the view includes (this replica's own being what it has pushed).
+        replica's changes that the view includes (this replica's own being what it has pushed). A replica that has
+        pushed nothing has no position: it is not registered in the bucket, so it is nobody's peer yet.
         """
         with self.db.read() as tx:
             changes = self._read(tx, _CURRENT)
             positions = _peer_positions(tx)
-            positions[self.replica] = int(tx.execute("SELECT pushed_seq FROM dsqlite_state").fetchone()[0])
+            pushed = int(tx.execute("SELECT pushed_seq FROM dsqlite_state").fetchone()[0])
+        if pushed:
+            positions[self.replica] = pushed
         return changes, positions
 
     def objects_since_snapshot(self) -> int:

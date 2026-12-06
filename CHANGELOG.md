@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-06)
 
 Every computer must run this version: an earlier dsqlite stops with `FormatError` when it reads what this one
 writes (object format 2), because it would not notice that change objects are deleted.

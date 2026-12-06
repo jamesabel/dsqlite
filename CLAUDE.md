@@ -94,6 +94,16 @@ dsqlite's tables live in the application's database, created by `db.migrate(MIGR
   what detects two databases sharing a replica id (`ReplicaIdConflictError`).
 - **A committed seq range holds only whole transactions**, because SQLite serializes writers. That is what makes G5
   hold without tracking transaction boundaries.
+- **dsqlite takes no part in a schema migration** (the owner's decision, 2026-12-05). The schema of the synced
+  tables is fixed for a database in a bucket; a change of another schema is a `SchemaMismatchError`, not something
+  to hold or adapt. The application starts over: `start_over(db)` (`remove_all()` in `_sql.py`) removes dsqlite's
+  triggers, tables and migration record, and the next `Sync` baselines the rows as a new replica. `dsqlite_state.target`
+  ties the local state to one bucket and name (`TargetChangedError`).
+- **A constraint violation while applying is held, not raised** (`Sync._apply()` catches `sqlite3.IntegrityError`):
+  the object waits, the peer is in `SyncResult.held`, and `_pull()` tries held peers again after the others for as
+  long as a pass applies something. It must never end the background thread, or one object strands the replica.
+- **One snapshot serves all replicas.** A due snapshot is uploaded only if the newest in the bucket is the one this
+  replica already knows (`dsqlite_state.snapshot_seen`), and `_snapshot_due()` staggers replicas by their id.
 - **Bucket objects are never overwritten**, and only old snapshots are deleted (the owner's decision, 2026-12-05,
   for the bucket's cost): each new snapshot deletes all but the newest two (`Bucket.delete_old_snapshots()`).
   Registrations and change objects are never deleted, so a replica can be offline indefinitely and the bucket holds

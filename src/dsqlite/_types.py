@@ -49,7 +49,9 @@ class SyncResult:
     pushed: int = 0  # local changes uploaded
     applied: int = 0  # remote changes that won and were written to the tables
     superseded: int = 0  # remote changes recorded in history only, because the local row was newer
-    held: list[str] = field(default_factory=list)  # peer replica ids whose changes wait for a local schema change
+    # Peer replica ids (or "snapshot") whose changes wait, because applying them violates a constraint of the local
+    # database. They are tried again at each sync, and applied once the local data allows it.
+    held: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -114,7 +116,17 @@ class TableError(DSQLiteError):
 
 
 class SchemaMismatchError(DSQLiteError):
-    """A remote change names a table or column that this replica's schema does not have."""
+    """
+    A remote change does not have the tables and columns of this replica's schema. The schema of the synced tables
+    is fixed for a database in a bucket: an application that changes it starts over (see start_over()).
+    """
+
+
+class TargetChangedError(DSQLiteError):
+    """
+    The local database has synced with another bucket or under another name. What it has recorded belongs there, so
+    to sync it somewhere else it starts over (see start_over()).
+    """
 
 
 class HistoryError(DSQLiteError):

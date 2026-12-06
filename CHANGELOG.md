@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `start_over(db)`: removes everything dsqlite keeps in a database, so that the next `Sync` starts from scratch.
+  It is how an application changes the schema of its synced tables or moves a database to another bucket or name.
+- `TargetChangedError`: a `Sync` is created on a database that has synced with another bucket or name.
+
+### Changed
+
+- A remote change that violates a constraint of the local database no longer raises `sqlite3.IntegrityError` and
+  ends the background thread. Its object waits (`SyncResult.held`, and a warning) and is tried again at each sync;
+  the other replicas' changes are applied meanwhile, and it is applied in the same sync if it only needed one of
+  those.
+- A change of another schema raises `SchemaMismatchError` and is no longer held: a schema change needs a new start
+  (`start_over()`), and dsqlite takes no other part in a migration. `SyncResult.held` now names the replicas whose
+  changes wait for a local constraint.
+- One replica's snapshot serves them all: a replica whose snapshot is due uploads none if another has uploaded one
+  since it started counting, and replicas differ by up to a quarter of `snapshot_every` in when theirs is due.
+  Every replica used to upload its own.
+
 ## 0.2.0 (2026-12-05)
 
 ### Added

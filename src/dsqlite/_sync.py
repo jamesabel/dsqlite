@@ -1,6 +1,7 @@
 """Sync: the public class that ties a local database to a bucket."""
 
 import logging
+import sqlite3
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -13,7 +14,7 @@ from msqlite import Database
 
 from ._bucket import Bucket
 from ._local import Local
-from ._types import Change, SchemaMismatchError, Stamp, Stored, SyncEvent, SyncResult, SyncStatus, Trigger, Usage
+from ._types import Change, Stamp, Stored, SyncEvent, SyncResult, SyncStatus, Trigger, Usage
 
 log = logging.getLogger("dsqlite")
 
@@ -45,7 +46,8 @@ class Sync:
     :param notifications: tell peers about each push, and listen for theirs, through awsimple Pub/Sub (SNS, SQS and
         DynamoDB) while the background thread runs. Without it, peers are found by polling alone.
     :param local_poll_s: seconds between background checks of the local database for changes to push
-    :param snapshot_every: upload a snapshot after this many change objects have been pushed or pulled (0 for never)
+    :param snapshot_every: upload a snapshot after about this many change objects have been pushed or pulled (0 for
+        never), unless another replica has uploaded one in the meantime: one replica's snapshot serves them all
     :param on_sync: called with a SyncEvent after each sync of the background thread that reached the bucket, whether
         it found a change or not (e.g. to keep a log). It is called on the background thread, so it should be quick;
         an exception it raises ends the thread like any other fault. Calls of sync() are not reported: they return
@@ -75,7 +77,7 @@ class Sync:
     ) -> None:
         aws = {"profile_name": profile_name, "aws_access_key_id": aws_access_key_id, "aws_secret_access_key": aws_secret_access_key, "region_name": region_name}
         self._aws: dict[str, Any] = {key: value for key, value in aws.items() if value is not None}
-        self._local = Local(db, tables)
+        self._local = Local(db, tables, target=f"s3://{bucket}/{name}")
         self._bucket = Bucket(bucket, name, self._aws)
         self._channel = f"dsqlite-{bucket}-{name}"
         self._notifications = notifications
@@ -124,8 +126,8 @@ class Sync:
         with self._lock:
             self._push(result)
             self._pull(result)
-            if self._snapshot_every and self._local.objects_since_snapshot() >= self._snapshot_every:
-                self._snapshot()
+            if self._snapshot_every and self._local.objects_since_snapshot() >= self._snapshot_due():
+                self._due_snapshot()
         return result
 
     def _push(self, result: SyncResult) -> None:
@@ -157,29 +159,47 @@ class Sync:
                 changes, positions = snapshot
                 positions.pop(self.replica, None)
                 if not self._apply(changes, positions, result, "snapshot", objects=0):
+                    result.held.append("snapshot")
                     return
             self._local.set_flag("bootstrapped")
-        positions = self._local.peer_positions()
-        for peer in self._bucket.replicas():
-            if peer == self.replica:
-                continue
-            for key in self._bucket.changes_after(peer, positions.get(peer, 0)):
-                changes, last_seq = self._bucket.get_changes(key)
-                if not self._apply(changes, {peer: last_seq}, result, peer, objects=1):
-                    break
+        # A peer whose next object can not be applied yet is tried again after the others, for as long as that gets
+        # anywhere: what one replica wrote can need what another wrote (a row that a constraint refers to).
+        waiting = [peer for peer in self._bucket.replicas() if peer != self.replica]
+        while waiting:
+            pulled = [self._pull_peer(peer, result) for peer in waiting]
+            held = [peer for peer, (_objects, complete) in zip(waiting, pulled, strict=True) if not complete]
+            if not held or not any(objects for objects, _complete in pulled):
+                result.held.extend(held)
+                return
+            waiting = held
+
+    def _pull_peer(self, peer: str, result: SyncResult) -> tuple[int, bool]:
+        """
+        Apply a peer's change objects that have not been applied here, in order. Returns how many were applied, and
+        False if one is held: nothing after it may be applied, so the rest wait with it.
+        """
+        applied = 0
+        for key in self._bucket.changes_after(peer, self._local.peer_positions().get(peer, 0)):
+            changes, last_seq = self._bucket.get_changes(key)
+            if not self._apply(changes, {peer: last_seq}, result, peer, objects=1):
+                return applied, False
+            applied += 1
+        return applied, True
 
     def _apply(self, changes: list[Change], positions: dict[str, int], result: SyncResult, source: str, objects: int) -> bool:
         """
         Apply the changes of one object from ``source`` (a peer's replica id, or "snapshot"), which counts as
-        ``objects`` change objects towards the next snapshot. Returns False if they are held because the local
-        schema does not match, in which case nothing later from that source may be applied.
+        ``objects`` change objects towards the next snapshot. Returns False if they are held because writing them
+        violates a constraint of the local database, in which case nothing of the object has been applied.
+
+        That is not a fault of the syncing, and it must not end it: the object waits in the bucket and is tried again
+        at each sync. It is applied once the local data allows it, e.g. when the row it refers to has arrived from
+        another replica, or the application has made room for it.
         """
         try:
             applied, superseded = self._local.apply(changes, positions, objects)
-        except SchemaMismatchError as e:
-            # Expected while replicas are being upgraded one at a time: the changes wait in the bucket.
-            log.warning(f"changes from {source} are held until the local schema matches: {e}")
-            result.held.append(source)
+        except sqlite3.IntegrityError as e:
+            log.warning(f"changes from {source} wait, applying them violates a constraint of the local database: {e}")
             return False
         result.applied += applied
         result.superseded += superseded
@@ -196,9 +216,25 @@ class Sync:
         """snapshot(), for a caller that holds the lock."""
         changes, positions = self._local.snapshot()
         key = self._bucket.put_snapshot(self.replica, changes, positions)
-        self._local.snapshot_uploaded()
+        self._local.snapshot_uploaded(key)
         self._bucket.delete_old_snapshots()  # this one has replaced them
         return key
+
+    def _snapshot_due(self) -> int:
+        """
+        The number of change objects after which this replica's snapshot is due: snapshot_every, and up to a quarter
+        more that differs by replica. Every replica counts the same objects, so without it all would find a
+        snapshot due at the same object and each upload one.
+        """
+        return self._snapshot_every + int(self.replica[:8], 16) % max(1, self._snapshot_every // 4)
+
+    def _due_snapshot(self) -> None:
+        """A snapshot is due (for a caller that holds the lock): upload one, unless another replica has since this one started counting."""
+        newest = self._bucket.newest_snapshot()
+        if newest is not None and newest != self._local.snapshot_seen():
+            self._local.snapshot_uploaded(newest)  # that one serves: count again from here
+        else:
+            self._snapshot()
 
     # history
 

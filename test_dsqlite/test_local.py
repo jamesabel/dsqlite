@@ -411,8 +411,10 @@ def test_change_objects_are_counted_towards_the_next_snapshot_in_the_database(tm
     local.apply([], {"peer": 2})  # a snapshot is not a change object
     assert local.objects_since_snapshot() == 2
     assert Local(db, ["files"]).objects_since_snapshot() == 2  # kept in the database, not in the object
-    local.snapshot_uploaded()
+    assert local.snapshot_seen() is None
+    local.snapshot_uploaded("a snapshot's key")
     assert local.objects_since_snapshot() == 0
+    assert Local(db, ["files"]).snapshot_seen() == "a snapshot's key"
 
 
 def plan(db: Database, statement: str) -> str:

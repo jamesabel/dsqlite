@@ -29,7 +29,7 @@ from ._sql import (
     stamp_columns,
     table_schema,
 )
-from ._types import Change, CheckIssue, HistoryError, SchemaMismatchError, Stamp, TableError, TargetChangedError, key_of, row_issue, values_of
+from ._types import Change, CheckIssue, DifferentSchemaError, HistoryError, LocalSchemaVersionError, Stamp, TableError, TargetChangedError, key_of, row_issue, values_of
 
 # Conditions on dsqlite_change (alias c), for Local._read():
 _CURRENT = f"EXISTS (SELECT 1 FROM dsqlite_row AS r WHERE r.tbl = c.tbl AND r.key = c.key AND {same_stamp('r', 'c')})"  # the change is the current state of its row
@@ -109,7 +109,7 @@ class Local:
                 tx.execute("UPDATE dsqlite_state SET target = ?", (target,))
             recorded = tx.execute("SELECT schema_version FROM dsqlite_state").fetchone()[0]
             if recorded is not None and recorded != schema_version:
-                raise SchemaMismatchError(f"this database has synced under schema version {recorded}, not {schema_version}. {START_OVER}")
+                raise LocalSchemaVersionError(f"this database has synced under schema version {recorded}, not {schema_version}. {START_OVER}")
             tx.execute("UPDATE dsqlite_state SET schema_version = ?", (schema_version,))
             self.tables = {name: read_table(tx, name) for name in tables}
             self.schema = {name: table_schema(tx, name) for name in sorted(self.tables)}  # as the bucket has it (see Bucket.put_schema())
@@ -175,7 +175,7 @@ class Local:
     def _check(table: Table, change: Change) -> None:
         """Raise SchemaMismatchError if the change's row does not have exactly the table's columns."""
         if change.row is not None and set(change.row) != set(table.columns):
-            raise SchemaMismatchError(f'table "{table.name}" has columns {sorted(table.columns)} here, the change has {sorted(change.row)}. {START_OVER}')
+            raise DifferentSchemaError(f'table "{table.name}" has columns {sorted(table.columns)} here, the change has {sorted(change.row)}. {START_OVER}')
 
     def _write(self, tx: Transaction, table: Table, change: Change) -> None:
         """Put or delete the change's row in its table."""
@@ -242,7 +242,7 @@ class Local:
             newest = Stamp(0, 0, "")
             for change in changes:
                 if change.table not in self.tables:
-                    raise SchemaMismatchError(f'table "{change.table}" is not synced here. {START_OVER}')
+                    raise DifferentSchemaError(f'table "{change.table}" is not synced here. {START_OVER}')
                 table = self.tables[change.table]
                 self._check(table, change)
                 stamp = change.stamp

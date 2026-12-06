@@ -75,6 +75,9 @@ class SyncStatus:
     # Why the last cycle was not completed. While running: AWS could not be reached or refused for now, and the next
     # cycle tries again. Not running: the fault that ended the thread (Sync.failure). None: nothing is wrong.
     problem: Exception | None = None
+    # The replicas (or "snapshot") whose changes waited at the last sync that completed, by this Sync on any thread,
+    # because applying them violates a constraint of the local database (SyncResult.held). None: nothing waits.
+    held: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -162,9 +165,35 @@ class TableError(DSQLiteError):
 class SchemaMismatchError(DSQLiteError):
     """
     The synced tables of this database do not have the schema that the bucket has for the database, which is the
-    one schema of all its replicas: the bucket has a newer version, or other columns under this version. An
-    application that changes the schema gives it a greater ``schema_version`` and starts over (see start_over()).
+    one schema of all its replicas. An application that changes the schema gives it a greater ``schema_version``
+    and starts over (see start_over()). Which mismatch it is, and so what there is to do, is the subclass.
     """
+
+
+class NewerSchemaError(SchemaMismatchError):
+    """
+    The bucket has a newer version of the schema than this replica (``version``): another replica has changed the
+    schema. This one changes its tables to it, starts over and syncs as that version.
+    """
+
+    def __init__(self, message: str, version: int) -> None:
+        super().__init__(message)
+        self.version = version  # the version that the bucket has
+
+
+class UnpublishedSchemaError(SchemaMismatchError):
+    """
+    The bucket does not have this replica's version of the schema, and has what was synced under an earlier one. If
+    the version is meant, Sync.change_schema() makes the change, which deletes that.
+    """
+
+
+class DifferentSchemaError(SchemaMismatchError):
+    """The synced tables or their columns are not those that the bucket has for this version of the schema."""
+
+
+class LocalSchemaVersionError(SchemaMismatchError):
+    """The local database has synced under another version of the schema: it starts over before it syncs under this one."""
 
 
 class TargetChangedError(DSQLiteError):

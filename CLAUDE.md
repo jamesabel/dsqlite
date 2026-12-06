@@ -107,6 +107,16 @@ dsqlite's tables live in the application's database, created by `db.migrate(MIGR
   for several changes). `Bucket.delete_version()` deletes each earlier version (a bucket from before schemas were
   written counts as version 1, `Bucket.has_objects()`); the version's schema object goes last, so a deletion that
   did not finish is seen and finished by the next replica of the new version, in a sync too.
+- **What is left under earlier versions is swept once per run.** A program still on an earlier version (in a sync
+  at the change, or a dsqlite 0.2.0, which reads no schema) can write under keys that were deleted. A version's
+  schema object records the versions it replaced (`replaces`), and the full `_check_schema()` (first sync of a run,
+  and `change_schema()`) deletes what it finds under those and under version 1 (`Sync._replaced()`). Not at every
+  sync: it is three listings per version. awsimple has no delimiter listing, so the roots cannot be enumerated.
+- **A `SchemaMismatchError` is always raised as one of its subclasses** (`NewerSchemaError`,
+  `UnpublishedSchemaError`, `DifferentSchemaError`, `LocalSchemaVersionError`), and schemas are compared by column
+  name, not by declaration order (`_columns()` in `_sync.py`).
+- **`Sync.snapshot()` pushes first**: a replica that starts from a snapshot takes its rows as synced, so each must
+  be in the bucket as a change too.
 - **Rows found by the baseline get the least stamp** (`FOUND`, time 0 and counter 0), not the current time, so a
   replica that starts with rows of its own never beats a synced write. Deletes found by the baseline get the
   current time.

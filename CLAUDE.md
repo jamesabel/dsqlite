@@ -22,7 +22,7 @@ at `../msqlite` and `../awsimple`):
 uv sync --no-build                 # wheels only; the venv must be a released Python (see below)
 uv run pytest                      # all tests, AWS mocked with moto
 uv run pytest test_dsqlite/test_sync.py::test_a_write_reaches_the_other_replica
-uv run pytest -m stress            # the stress test, not part of the normal run or CI (see below)
+uv run pytest -m "not stress"      # without the stress test, which takes about a minute (see below)
 uv run ruff check src test_dsqlite example
 uv run ruff format src test_dsqlite example
 uv run mypy                        # strict, src/dsqlite only
@@ -34,8 +34,8 @@ uv run --group example python -m example.todo   # the PySide6 todo list example,
   fails any test that produces an error-level log record.
 - What the test modules share is in `test_dsqlite/helpers.py` (`make_database()`, whose databases an autouse fixture
   closes, `execute()`, `rows()`, `wait_for()`, `client_error()`, `offline_error()`) and `conftest.py` (fixtures).
-- The stress test (`test_dsqlite/test_stress.py`, marker `stress`, deselected by `addopts` in `pytest.ini`) is run
-  by hand: nodes that write, sync, restart, crash in a push, join late and clear the database at random, in turn
+- The stress test (`test_dsqlite/test_stress.py`, marker `stress`) is part of a local `uv run pytest` and is
+  skipped in CI (the owner, 2026-12-06), by the environment variable `CI` that GitHub Actions sets: nodes that write, sync, restart, crash in a push, join late and clear the database at random, in turn
   and at once with background threads, checked against an oracle and `Sync.check()`. `DSQLITE_STRESS_S` is the
   seconds each of its two tests runs (default 30), `DSQLITE_STRESS_SEED` repeats a run's operations (a run prints
   its seed), `DSQLITE_STRESS_NODES` the number of nodes (default 5). Run it after a change to the syncing.

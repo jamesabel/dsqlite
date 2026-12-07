@@ -10,8 +10,10 @@ import os
 import uuid
 from collections.abc import Iterator
 
+from tobool import to_bool_strict
+
 os.environ.setdefault("AWSIMPLE_USE_MOTO_MOCK", "1")
-if os.environ["AWSIMPLE_USE_MOTO_MOCK"] == "1":
+if to_bool_strict(os.environ["AWSIMPLE_USE_MOTO_MOCK"]):
     # A machine with no AWS configuration (CI) has no region, which creating a bucket needs even when mocked.
     os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
 

@@ -671,6 +671,7 @@ dev = [
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "ruff" },
+    { name = "tobool" },
 ]
 example = [
     { name = "balsa" },
@@ -696,6 +697,7 @@ dev = [
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "ruff" },
+    { name = "tobool" },
 ]
 example = [
     { name = "balsa", specifier = ">=0.27.0" },

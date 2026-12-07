@@ -46,7 +46,6 @@ import multiprocessing
 import os
 import queue
 import random
-import shutil
 import socket
 import sys
 import threading
@@ -60,6 +59,7 @@ from typing import Any
 import pytest
 from awsimple import S3Access, is_mock
 from msqlite import Database
+from tobool import to_bool_strict
 
 from dsqlite import NewerSchemaError, Stamp, Sync, start_over
 from dsqlite._bucket import SNAPSHOT_PART_BYTES
@@ -70,7 +70,7 @@ DURATION_S = float(os.environ.get("DSQLITE_STRESS_S", "30"))
 SEED = int(os.environ.get("DSQLITE_STRESS_SEED", random.SystemRandom().randrange(1_000_000)))
 NODES = int(os.environ.get("DSQLITE_STRESS_NODES", "5"))
 PROCESSES = int(os.environ.get("DSQLITE_STRESS_PROCESSES", "8"))
-STATUS = os.environ.get("DSQLITE_STRESS_STATUS", "0") not in ("", "0")
+STATUS = to_bool_strict(os.environ.get("DSQLITE_STRESS_STATUS"))
 
 KEYS = 12  # the small rows: few, so that the nodes write the same rows
 BIG_KEYS = 8  # the large rows
@@ -87,7 +87,7 @@ type Write = tuple[str, int, tuple[str, int, str] | None]  # a write of a row: i
 type Logged = tuple[int, str, Stamp, Row | None]  # a write as a node logs it: the version it was made under, key, stamp, row
 
 # Every test of this module: marked, and not run in CI.
-pytestmark = [pytest.mark.stress, pytest.mark.skipif(bool(os.environ.get("CI")), reason="the stress test is run locally, not in CI")]
+pytestmark = [pytest.mark.stress, pytest.mark.skipif(to_bool_strict(os.environ.get("CI")), reason="the stress test is run locally, not in CI")]
 
 
 def brief(values: tuple[object, ...]) -> Row:
@@ -106,7 +106,7 @@ class Status:
     """
     The status line of a test, for a terminal, if ``DSQLITE_STRESS_STATUS`` is set: how long the test has run and
     what it has done. An update is written over the one before it (a carriage return and no new line), so it stays
-    one line however long the test runs; it is cut to the terminal's width, since a line that wraps is two.
+    one line however long the test runs. It is written whole, whatever the terminal's width (the owner, 2026-12-06).
     """
 
     def __init__(self, capsys: pytest.CaptureFixture[str], test: str) -> None:
@@ -115,12 +115,12 @@ class Status:
         self._updated = 0.0  # when the line was last written
         self._width = 0  # of what is on the line
 
-    def update(self, text: str, now: bool = False) -> None:
-        """Say what the test has done. Unless it is to be ``now``, an update soon after another is left out."""
+    def update(self, counts: dict[str, int], note: str = "", now: bool = False) -> None:
+        """Say what the test has done, and what it is doing if that is worth a note. Unless it is to be ``now``, an update soon after another is left out."""
         if not STATUS or (not now and time.monotonic() - self._updated < 0.5):
             return
         self._updated = time.monotonic()
-        line = f"{self._test} {self._updated - self._start:.0f} s of {DURATION_S:.0f}: {text}"[: shutil.get_terminal_size().columns - 1]
+        line = f"{self._test} {self._updated - self._start:.0f}/{DURATION_S:.0f}s " + (f"{note}: " if note else "") + ", ".join(f"{what}={done}" for what, done in counts.items())
         with self._capsys.disabled():  # pytest keeps what a test prints, and this is for now
             sys.stdout.write("\r" + line.ljust(self._width))
             sys.stdout.flush()
@@ -427,8 +427,8 @@ def test_stress_nodes_in_turn(tmp_path: Path, bucket: str, capsys: pytest.Captur
             verify(nodes)
             most_parts = max(most_parts, snapshot_parts(bucket, nodes[0].version))
             counts["verify"] += 1
-        status.update(f"steps {steps}, " + ", ".join(f"{what} {done}" for what, done in counts.items()) + f", parts {most_parts}")
-    status.update(f"the last checks: steps {steps}", now=True)
+        status.update(counts | {"parts": most_parts})
+    status.update(counts | {"parts": most_parts}, "the last checks", now=True)
     status.close()
     settle(nodes)
     verify(nodes)
@@ -501,14 +501,15 @@ def run_node(
         try:
             while not stop.is_set():
                 node.follow_if_told()
+                # A clear is rare: it is every node's, and a version that lasts a second or two never has a snapshot.
                 roll = generator.random()
-                if roll < 0.965:
+                if roll < 0.969:
                     node.write(generator)
                     count("write")
-                elif roll < 0.97:
+                elif roll < 0.974:
                     node.fill(generator)
                     count("fill")
-                elif roll < 0.99:
+                elif roll < 0.999:
                     node.restart()
                     count("restart")
                 else:
@@ -594,8 +595,8 @@ def test_stress_nodes_at_once_in_processes(tmp_path: Path, bucket: str, endpoint
     processes = [context.Process(target=run_node, args=(tmp_path, bucket, endpoint, number, SEED, counts, state, stop, finish, results)) for number in range(PROCESSES)]
     most_parts = 0  # of any snapshot that was looked at
 
-    def progress() -> str:
-        return ", ".join(f"{what} {done}" for what, done in zip(COUNTED, counts[:], strict=True)) + f", parts {most_parts}"
+    def progress() -> dict[str, int]:
+        return dict(zip(COUNTED, counts[:], strict=True)) | {"parts": most_parts}
 
     try:
         for process in processes:
@@ -605,7 +606,7 @@ def test_stress_nodes_at_once_in_processes(tmp_path: Path, bucket: str, endpoint
             most_parts = max(most_parts, snapshot_parts(bucket, max(1, *state[::2])))
             status.update(progress())
         stop.set()
-        status.update(f"stopping: {progress()}", now=True)
+        status.update(progress(), "stopping", now=True)
         logs = received(results, processes, "writes")
         # The nodes have stopped writing: their threads bring them to the same rows, each following the clears it has not yet.
         deadline = time.monotonic() + SETTLE_S
@@ -615,7 +616,7 @@ def test_stress_nodes_at_once_in_processes(tmp_path: Path, bucket: str, endpoint
             have = [[brief(row) for row in rows(db)] for db in dbs]
             if all(found == want for found in have) and not any(unpushed) and len(set(versions)) == 1 and versions[0]:
                 break
-            status.update(f"{sum(found == want for found in have)} of {PROCESSES} agree: {progress()}", now=True)
+            status.update(progress(), f"{sum(found == want for found in have)} of {PROCESSES} agree", now=True)
             assert all(process.exitcode is None for process in processes), f"a process has ended: {[process.exitcode for process in processes]}"
             assert time.monotonic() < deadline, f"the nodes did not agree: versions {versions}, unpushed {unpushed}, rows {[len(found) for found in have]}, expected {len(want)} rows"
             time.sleep(0.5)

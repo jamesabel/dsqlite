@@ -30,6 +30,8 @@ uv build
 uv run --group example python -m example.todo   # the PySide6 todo list example, a package (settings are in-app preferences)
 ```
 
+- An environment variable that is true or false is read with `tobool.to_bool_strict()` (the owner, 2026-12-06),
+  never by comparing its text.
 - Tests set `AWSIMPLE_USE_MOTO_MOCK=1` in `test_dsqlite/conftest.py` before awsimple is imported. An autouse fixture
   fails any test that produces an error-level log record.
 - What the test modules share is in `test_dsqlite/helpers.py` (`make_database()`, whose databases an autouse fixture

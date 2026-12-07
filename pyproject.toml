@@ -43,6 +43,8 @@ dev = [
     # moto[server]: that installs every service's dependencies.
     "flask",
     "flask-cors",
+    # how the tests read an environment variable that is true or false (to_bool_strict())
+    "tobool",
     # linters
     "ruff",
     "mypy",

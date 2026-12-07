@@ -39,6 +39,10 @@ dev = [
     "pytest-cov",
     # awsimple runs against moto when AWSIMPLE_USE_MOTO_MOCK=1 (see test_dsqlite/conftest.py); dynamodb is for Pub/Sub.
     "moto[s3,sns,sqs,dynamodb]",
+    # moto's server, which gives the processes of the stress test one bucket (test_dsqlite/test_stress.py). Not
+    # moto[server]: that installs every service's dependencies.
+    "flask",
+    "flask-cors",
     # linters
     "ruff",
     "mypy",

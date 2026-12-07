@@ -1,4 +1,7 @@
-"""Value types and exceptions shared across dsqlite."""
+"""
+Value types and exceptions shared across dsqlite, and the two functions that turn primary key values into a row key
+and back. Everything that an application gets from dsqlite or catches is defined here.
+"""
 
 from dataclasses import astuple, dataclass, field
 from typing import Any, Literal, Self
@@ -107,7 +110,7 @@ class Usage:
 class Stored:
     """What a database holds in its bucket, from every replica: what AWS charges storage for."""
 
-    objects: int = 0  # the objects: registrations, change objects and snapshots
+    objects: int = 0  # the objects: schemas, registrations and retirements, change objects, snapshots with their parts, and acks
     size: int = 0  # their size in bytes, as stored (compressed)
 
 
@@ -224,6 +227,21 @@ class RetiredError(DSQLiteError):
 
 class HistoryError(DSQLiteError):
     """A requested historical state does not exist."""
+
+
+class ReplicaIdConflictError(DSQLiteError):
+    """
+    The bucket already holds a different object under this replica's id. Two databases are using one replica id,
+    which happens when a database file is copied: call Sync.new_replica_id() on the copy.
+    """
+
+
+class BucketNotFoundError(DSQLiteError):
+    """The S3 bucket does not exist. dsqlite does not create it: the application or its user does."""
+
+
+class FormatError(DSQLiteError):
+    """A bucket object was written by a newer dsqlite than this one."""
 
 
 REAL_KEY = "a REAL primary key value cannot be synced"  # the message wherever one is refused: in Python and in the triggers

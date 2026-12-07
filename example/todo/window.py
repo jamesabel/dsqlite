@@ -2,18 +2,17 @@
 
 import logging
 
-from awsimple import AWSimpleException
-from botocore.exceptions import BotoCoreError, ClientError
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QBrush, QCloseEvent, QColor, QIcon, QPalette
 from PySide6.QtWidgets import QAbstractItemView, QDialog, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget
 
-from dsqlite import BucketNotFoundError, DSQLiteError, SchemaMismatchError, Sync, Usage
+from dsqlite import BucketNotFoundError, SchemaMismatchError, Sync, Usage
 
 from .bucket import create_bucket
 from .check import DatabaseCheck, check_summary, check_text
 from .constants import APPLICATION_NAME, APPLICATION_TITLE, SYNC_STOPPED
 from .dialogs import HistoryDialog, ItemDialog, PreferencesDialog
+from .errors import BUCKET_ERRORS
 from .log_tab import SyncLogTab
 from .preferences import TodoPreferences
 from .session import Session
@@ -91,30 +90,26 @@ class TodoWindow(QMainWindow):
     def _items_tab(self) -> QWidget:
         """The tab of the items: a row of buttons above the table. The buttons that act on the selected item are noted (see _select())."""
         buttons = QHBoxLayout()
-        for label, action, needs_selection in (
-            ("Add", self.add, False),
-            ("Edit", self.edit, True),
-            ("Finish / reopen", self.toggle_finished, True),
-            ("Delete", self.delete, True),
-            ("History", self.history, True),
-            ("Sync", self.sync_now, False),
-            ("DB check", self.check_database, False),
-            ("Clear", self.clear, False),
-            ("Preferences", self.preferences, False),
+        made: dict[str, QPushButton] = {}
+        # Each button: its label, what it does, whether it acts on the selected item, and its tool tip.
+        for label, action, needs_selection, tool_tip in (
+            ("Add", self.add, False, ""),
+            ("Edit", self.edit, True, ""),
+            ("Finish / reopen", self.toggle_finished, True, ""),
+            ("Delete", self.delete, True, ""),
+            ("History", self.history, True, ""),
+            ("Sync", self.sync_now, False, "Sync with the other computers now, instead of at the next poll"),
+            ("DB check", self.check_database, False, "Check that this computer's database and the bucket are consistent"),
+            ("Clear", self.clear, False, "Delete the entire list, on every computer"),
+            ("Preferences", self.preferences, False, ""),
         ):
-            button = QPushButton(label)
+            button = made[label] = QPushButton(label)
             button.clicked.connect(action)
+            button.setToolTip(tool_tip)
             buttons.addWidget(button)
             if needs_selection:
                 self._selection_buttons.append(button)
-            if action == self.sync_now:
-                button.setToolTip("Sync with the other computers now, instead of at the next poll")
-                self._sync_button = button
-            if action == self.check_database:
-                button.setToolTip("Check that this computer's database and the bucket are consistent")
-                self._check_button = button
-            if action == self.clear:
-                button.setToolTip("Delete the entire list, on every computer")
+        self._sync_button, self._check_button = made["Sync"], made["DB check"]  # the two that are disabled at times
         buttons.addStretch()
         tab = QWidget()
         layout = QVBoxLayout(tab)
@@ -194,9 +189,13 @@ class TodoWindow(QMainWindow):
             return self._sync.failure is None
         if isinstance(failure, SchemaMismatchError):
             return self._follow()
+        self._say_stopped(failure)
+        return False
+
+    def _say_stopped(self, failure: Exception) -> None:
+        """Tell the user that syncing has stopped, and why."""
         log.warning(f"syncing has stopped: {failure!r}")
         QMessageBox.critical(self, APPLICATION_TITLE, f"{SYNC_STOPPED}\n\n{failure!r}")
-        return False
 
     def _follow(self) -> bool:
         """
@@ -206,9 +205,8 @@ class TodoWindow(QMainWindow):
         self._drop_check()
         try:
             cleared = self._session.follow()
-        except (BotoCoreError, ClientError, AWSimpleException, DSQLiteError) as e:
-            log.warning(f"syncing has stopped: {e!r}")
-            QMessageBox.critical(self, APPLICATION_TITLE, f"{SYNC_STOPPED}\n\n{e!r}")
+        except BUCKET_ERRORS as e:
+            self._say_stopped(e)
             return False
         self._failure_shown = False
         if cleared:
@@ -370,7 +368,7 @@ class TodoWindow(QMainWindow):
         try:
             self._session.clear()
             self._session.log.note("clear", "Every item was deleted, on this computer and in the bucket")
-        except (BotoCoreError, ClientError, AWSimpleException, DSQLiteError) as e:
+        except BUCKET_ERRORS as e:
             log.warning(f"the list was not cleared: {e!r}")
             self._session.log.note("clear", f"The list was not cleared: {e!r}")
             QMessageBox.warning(self, APPLICATION_TITLE, f"The list was not cleared.\n\n{e!r}")

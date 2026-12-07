@@ -11,8 +11,14 @@ from pathlib import Path
 from botocore.exceptions import ClientError, EndpointConnectionError
 from msqlite import Database
 
+# The table that most tests sync.
+FILES_SCHEMA = "CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER, note TEXT)"
+
 # For a Sync whose background thread a test waits for: it looks for something to do this often, in seconds.
 FAST = {"poll_s": 0.1, "local_poll_s": 0.05}
+# For one whose background thread must sync only when the test makes it: its poll interval is far longer than a test,
+# so a local write, a notification or wake() is what delivers a change in time.
+WOKEN = {"poll_s": 3600.0, "local_poll_s": 0.05}
 
 _databases: list[Database] = []  # those made by make_database() in the current test
 

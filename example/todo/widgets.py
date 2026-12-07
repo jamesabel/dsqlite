@@ -1,9 +1,10 @@
-"""What the window and the dialogs have in common: a read-only table, a form dialog, and saving and restoring where things are."""
+"""What the window and the dialogs have in common: a read-only table, a tab that is one, a form dialog, and saving and restoring where things are."""
 
 from collections.abc import Sequence
 
 from PySide6.QtCore import QByteArray
-from PySide6.QtWidgets import QAbstractItemView, QDialog, QDialogButtonBox, QFormLayout, QTableWidget, QTableWidgetItem, QWidget
+from PySide6.QtGui import QShowEvent
+from PySide6.QtWidgets import QAbstractItemView, QDialog, QDialogButtonBox, QFormLayout, QLabel, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 
 # How a selected row is drawn: one band in the highlight colour. Without it the Windows 11 style draws a short
 # vertical bar at the left of every cell of the row, which reads as a mark on each cell and not as one selected row.
@@ -36,6 +37,58 @@ def set_row(table: QTableWidget, row: int, texts: Sequence[str]) -> list[QTableW
     for column, cell in enumerate(cells):
         table.setItem(row, column, cell)
     return cells
+
+
+def table_texts(table: QTableWidget, columns: int) -> list[list[str]]:
+    """The texts of the first ``columns`` columns of a table, row by row."""
+    return [[table.item(row, column).text() for column in range(columns)] for row in range(table.rowCount())]
+
+
+class TableTab(QWidget):
+    """
+    A tab that is a read-only table above a note on what the table lists. The table has an empty last column that
+    takes the width that is left. A subclass fills the table, and says in fit_columns() how wide its columns are
+    until the user changes them.
+
+    :param headers: the header of each column
+    :param note: what the table lists, in words for the user
+    :param rows: the number of rows to start with
+    """
+
+    def __init__(self, headers: Sequence[str], note: str, rows: int = 0) -> None:
+        super().__init__()
+        self._columns = len(headers)  # without the empty last column
+        self._table = read_only_table(headers, rows, spacer=True)
+        label = QLabel(note)
+        label.setWordWrap(True)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self._table)
+        layout.addWidget(label)
+        self._fit = True  # fit the columns when the tab is first shown, unless the user's widths are restored
+
+    def showEvent(self, event: QShowEvent) -> None:
+        """The tab is shown: the first time, fit the columns, whose texts only now have their final font."""
+        super().showEvent(event)
+        if self._fit:
+            self._fit = False
+            self.fit_columns()
+
+    def fit_columns(self) -> None:
+        """Give the columns the widths they have until the user changes them. A subclass says how."""
+        raise NotImplementedError
+
+    def saved_columns(self) -> str:
+        """The widths of the table's columns, to keep in the preferences."""
+        return saved_columns(self._table)
+
+    def restore_columns(self, saved: str) -> None:
+        """Give the table's columns the widths that were saved, if any were: the user's widths are then kept as they are."""
+        restore_columns(self._table, saved)
+        self._fit = self._fit and not saved
+
+    def cells(self) -> list[list[str]]:
+        """The texts of the table, row by row, without the empty last column."""
+        return table_texts(self._table, self._columns)
 
 
 class FormDialog(QDialog):

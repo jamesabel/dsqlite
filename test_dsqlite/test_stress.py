@@ -4,7 +4,7 @@ random, and whose databases must end up as an oracle says. All tests here are AI
 helpers.
 
 It is part of a local test run and is skipped in CI (where the environment variable ``CI`` is set, as GitHub Actions
-does): it takes about a minute, and a run is not the same twice. Its tests have the marker ``stress``::
+does): it takes a minute and a half, and a run is not the same twice. Its tests have the marker ``stress``::
 
     uv run pytest -m stress          # it alone
     uv run pytest -m "not stress"    # everything else
@@ -17,37 +17,66 @@ AWS is mocked with moto like in every other test. The environment sets how it ru
   since their timing is not the seed's.
 - ``DSQLITE_STRESS_NODES``: how many nodes there are at the start (default 5).
 
+The database is large for much of a run: besides the few small rows that every node keeps writing, it has
+``BIG_KEYS`` rows of ``BIG_CHARS`` characters each, which a node writes all at once (``Node.fill()``, as an
+application that imports data) and one at a time. Together they are more than a snapshot part
+(``dsqlite._bucket.SNAPSHOT_PART_BYTES``), so the snapshots of a run are in several parts, the nodes that join or
+were away start from such snapshots, and a push holds megabytes. Each test ends with a snapshot of the full database
+that must have several parts, and a new node that starts from it.
+
 What must hold in the end, and at times during the run: every node has the same rows; they are the rows the oracle
 expects (of the writes made since the database was last cleared, the one with the greatest stamp of each row); and
 ``Sync.check()`` finds every node's database and the bucket consistent.
 """
 
+import collections
 import contextlib
 import itertools
 import os
 import random
 import threading
 import time
+import zlib
 from pathlib import Path
 
 import pytest
+from awsimple import S3Access
 
 from dsqlite import NewerSchemaError, Stamp, Sync, start_over
+from dsqlite._bucket import SNAPSHOT_PART_BYTES
 
-from .helpers import make_database
+from .helpers import FILES_SCHEMA, make_database, rows
 
 DURATION_S = float(os.environ.get("DSQLITE_STRESS_S", "30"))
 SEED = int(os.environ.get("DSQLITE_STRESS_SEED", random.SystemRandom().randrange(1_000_000)))
 NODES = int(os.environ.get("DSQLITE_STRESS_NODES", "5"))
 
-SCHEMA = "CREATE TABLE files (path TEXT PRIMARY KEY, size INTEGER, note TEXT)"
-KEYS = 12  # few, so that the nodes write the same rows
-SETTLE_S = 120.0  # how long the nodes may take to agree once they have stopped writing
+KEYS = 12  # the small rows: few, so that the nodes write the same rows
+BIG_KEYS = 8  # the large rows
+BIG_CHARS = (1 << 20, 2 << 20)  # how long the note of a large row is: at least, and less than
+BIG_WRITE = 0.03  # how many of the writes also write one large row
+SETTLE_S = 300.0  # how long the nodes may take to agree once they have stopped writing
 
-type Row = tuple[object, ...]
+# A snapshot counts two bytes for each character of a text, so the large rows alone are more than one part.
+assert BIG_KEYS * BIG_CHARS[0] * 2 > SNAPSHOT_PART_BYTES
+
+type Row = tuple[object, ...]  # a row as the test compares and logs it: see brief()
+type Write = tuple[str, int, tuple[str, int, str] | None]  # a write of a row: its key, how it is written (see Node._commit()), the row or None for a delete
 
 # Every test of this module: marked, and not run in CI.
 pytestmark = [pytest.mark.stress, pytest.mark.skipif(bool(os.environ.get("CI")), reason="the stress test is run locally, not in CI")]
+
+
+def brief(values: tuple[object, ...]) -> Row:
+    """A row with each long text as its length and checksum, so that megabytes are neither kept for the oracle nor printed."""
+    return tuple(f"{len(value)} characters, crc {zlib.crc32(value.encode()):08x}" if isinstance(value, str) and len(value) > 100 else value for value in values)
+
+
+def snapshot_parts(bucket: str, version: int) -> int:
+    """How many parts the snapshot with the most parts has, of those that the bucket has under a schema version."""
+    root = "db/" if version == 1 else f"db/v{version}/"
+    parts = collections.Counter(key.rsplit("/", 1)[0] for key in S3Access(bucket).keys(f"{root}snapshot-parts/"))
+    return max(parts.values(), default=0)
 
 
 class Crash(Exception):
@@ -59,7 +88,7 @@ class Node:
 
     def __init__(self, directory: Path, bucket: str, name: str, background: bool = False) -> None:
         self.name, self.bucket, self.background = name, bucket, background
-        self.db = make_database(directory, SCHEMA, name=name)
+        self.db = make_database(directory, FILES_SCHEMA, name=name)
         self.version = 1  # the schema version, which counts the clears: one more for each
         self.writes: list[tuple[int, str, Stamp, Row | None]] = []  # each write: the version it was made under, key, stamp, row
         self.new = True  # new to the bucket: it has not synced since it was made or started over
@@ -86,36 +115,60 @@ class Node:
             self.sync.stop()
 
     def rows(self) -> list[Row]:
+        """The node's rows, as the oracle has them."""
+        return [brief(row) for row in rows(self.db)]
+
+    def paths(self) -> list[str]:
+        """The primary key of each of the node's rows."""
         with self.db.read() as tx:
-            return [tuple(row) for row in tx.execute("SELECT * FROM files ORDER BY path").fetchall()]
+            return [str(row[0]) for row in tx.execute("SELECT path FROM files").fetchall()]
+
+    def _big(self, number: int, generator: random.Random) -> tuple[str, int, str]:
+        """A large row: megabytes of a text that no other write has (and that compresses well, for the mocked bucket's memory)."""
+        word = f"{self.name}-{generator.randrange(10**9)} "
+        return (f"big{number}", generator.randrange(1000), word * (generator.randrange(*BIG_CHARS) // len(word)))
 
     def write(self, generator: random.Random) -> None:
         """
-        One transaction that writes one to three rows (an insert or update, a REPLACE, or a delete each), read back,
-        and logged with the stamp that dsqlite gave each write.
+        One transaction that writes one to three small rows (an insert or update, a REPLACE, or a delete each), and
+        at times a large row as well.
         """
-        wrote: dict[str, Row | None] = {}
+        writes: list[Write] = []
+        for number in generator.sample(range(KEYS), generator.randrange(1, 4)):
+            kind = generator.randrange(8)
+            writes.append((f"k{number}", kind, None if kind < 2 else (f"k{number}", generator.randrange(1000), self.name)))
+        if generator.random() < BIG_WRITE:
+            number, kind = generator.randrange(BIG_KEYS), generator.randrange(8)
+            writes.append((f"big{number}", kind, None if kind < 2 else self._big(number, generator)))
+        self._commit(writes)
+
+    def fill(self, generator: random.Random) -> None:
+        """One transaction that writes every large row, as an application that imports data: the database is then several snapshot parts."""
+        self._commit([(f"big{number}", 4, self._big(number, generator)) for number in range(BIG_KEYS)])
+
+    def _commit(self, writes: list[Write]) -> None:
+        """
+        Make the writes in one transaction (kind 0 and 1: a delete, 2 and 3: a REPLACE, above: an insert or update),
+        read them back, and log each with the stamp that dsqlite gave it.
+        """
         with self.db.write() as tx:
-            for number in generator.sample(range(KEYS), generator.randrange(1, 4)):
-                key, kind = f"k{number}", generator.randrange(8)
-                row = (key, generator.randrange(1000), self.name)
-                if kind < 2:
+            for key, kind, row in writes:
+                if row is None:
                     tx.execute("DELETE FROM files WHERE path = ?", (key,))
                 elif kind < 4:
                     tx.execute("INSERT OR REPLACE INTO files VALUES (?, ?, ?)", row)
                 else:
                     tx.execute("INSERT INTO files VALUES (?, ?, ?) ON CONFLICT (path) DO UPDATE SET size = excluded.size, note = excluded.note", row)
-                wrote[key] = None if kind < 2 else row
         if not self.background:  # with the thread, a peer's newer write may have been applied since
             with self.db.read() as tx:
-                for key, row in wrote.items():
+                for key, _kind, row in writes:
                     found = tx.execute("SELECT * FROM files WHERE path = ?", (key,)).fetchone()
                     assert (None if found is None else tuple(found)) == row, f"{self.name} does not read what it wrote to {key}"
-        for key in wrote:
+        for key, _kind, _row in writes:
             local = [change for change in self.sync.history("files", key) if change.origin == "local"]
             if local:  # none: a delete of a row that was not there is no write
                 row = local[-1].row
-                self.writes.append((self.version, key, local[-1].stamp, None if row is None else (row["path"], row["size"], row["note"])))
+                self.writes.append((self.version, key, local[-1].stamp, None if row is None else brief((row["path"], row["size"], row["note"]))))
 
     def restart(self) -> None:
         """The node's application ends and runs again."""
@@ -226,7 +279,9 @@ def histories(nodes: list[Node], state: list[Row], want: list[Row]) -> str:
     for key in sorted({str(row[0]) for row in set(state) ^ set(want)}):
         for node in nodes:
             lines.append(f"{key} on {node.name} (version {node.version}, replica {node.sync.replica[:6]}):")
-            lines += [f"    {change.origin} {change.op} {change.stamp.wall_ms}.{change.stamp.counter} {change.stamp.replica[:6]} {change.row}" for change in node.sync.history("files", key)]
+            for change in node.sync.history("files", key):
+                row = None if change.row is None else brief(tuple(change.row.values()))
+                lines.append(f"    {change.origin} {change.op} {change.stamp.wall_ms}.{change.stamp.counter} {change.stamp.replica[:6]} {row}")
             lines += [f"    logged: version {version} {stamp.wall_ms}.{stamp.counter} {row}" for version, logged, stamp, row in node.writes if logged == key][-3:]
     return "\n".join(lines)
 
@@ -242,12 +297,35 @@ def verify(nodes: list[Node]) -> None:
         assert result.ok, f"{node.name}: {[str(issue) for issue in result.issues]}"
 
 
+def large_snapshot(nodes: list[Node], directory: Path, bucket: str, generator: random.Random) -> int:
+    """
+    The end of each test, with nodes that have settled and are synced on the calling thread: a node writes every
+    large row, its snapshot of the full database has several parts, and a new node that starts from it has the rows
+    of the others. Returns the number of parts.
+    """
+    nodes[0].fill(generator)
+    settle(nodes)
+    assert len(nodes[0].rows()) >= BIG_KEYS
+    key = nodes[0].sync.snapshot()
+    stem = key.rsplit("/", 1)[1].removesuffix(".json.gz")
+    parts = len([part for part in S3Access(bucket).keys(key.rsplit("/", 2)[0] + "/snapshot-parts/") if f"/{stem}/" in part])
+    assert parts > 1, f"a snapshot of {BIG_KEYS} large rows has {parts} parts"
+    late = Node(directory, bucket, f"n{len(nodes)}")  # the snapshot has deleted the change objects, so it is all there is to start from
+    nodes.append(late)
+    settle(nodes)
+    verify(nodes)
+    assert len(late.rows()) >= BIG_KEYS
+    return parts
+
+
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
 def test_stress_nodes_in_turn(tmp_path: Path, bucket: str) -> None:
     print(f"DSQLITE_STRESS_SEED={SEED} DSQLITE_STRESS_S={DURATION_S} DSQLITE_STRESS_NODES={NODES}")
     generator = random.Random(SEED)
     nodes = [Node(tmp_path, bucket, f"n{number}") for number in range(NODES)]
-    counts = dict.fromkeys(("write", "sync", "restart", "crash", "snapshot", "join", "clear", "verify"), 0)
+    nodes[0].fill(generator)  # large from the start
+    counts = dict.fromkeys(("write", "fill", "sync", "restart", "crash", "snapshot", "join", "clear", "verify"), 0)
+    most_parts = 0  # of any snapshot that was looked at
     deadline = time.monotonic() + DURATION_S
     steps = 0
     while time.monotonic() < deadline:
@@ -256,23 +334,27 @@ def test_stress_nodes_in_turn(tmp_path: Path, bucket: str) -> None:
         if roll < 0.55:
             node.write(generator)
             counts["write"] += 1
-        elif roll < 0.90:
+        elif roll < 0.89:
             node.do_sync()
             counts["sync"] += 1
-        elif roll < 0.94:
+        elif roll < 0.93:
             node.restart()
             counts["restart"] += 1
-        elif roll < 0.96:
+        elif roll < 0.95:
             node.crash_in_push()
             counts["crash"] += 1
-        elif roll < 0.98:
+        elif roll < 0.97:
             node.do_sync()
             node.sync.snapshot()
+            most_parts = max(most_parts, snapshot_parts(bucket, node.version))
             counts["snapshot"] += 1
-        elif roll < 0.99:
+        elif roll < 0.98:
             if len(nodes) < NODES + 3:  # a node that joins late, with nothing: it starts from a snapshot, or follows a clear
                 nodes.append(Node(tmp_path, bucket, f"n{len(nodes)}"))
                 counts["join"] += 1
+        elif roll < 0.99:
+            node.fill(generator)
+            counts["fill"] += 1
         else:
             node.do_sync()
             node.clear()
@@ -280,10 +362,12 @@ def test_stress_nodes_in_turn(tmp_path: Path, bucket: str) -> None:
         if steps % 250 == 0:  # not only at the end: a failure is then near what caused it
             settle(nodes)
             verify(nodes)
+            most_parts = max(most_parts, snapshot_parts(bucket, nodes[0].version))
             counts["verify"] += 1
     settle(nodes)
     verify(nodes)
-    print(f"{steps} steps: {counts}, {len(expected(nodes))} rows, schema version {nodes[0].version}")
+    most_parts = max(most_parts, large_snapshot(nodes, tmp_path, bucket, generator))
+    print(f"{steps} steps: {counts}, {len(expected(nodes))} rows, schema version {nodes[0].version}, snapshots of up to {most_parts} parts")
     assert counts["write"] and counts["sync"]
 
 
@@ -293,7 +377,7 @@ def test_stress_nodes_at_once_with_background_threads(tmp_path: Path, bucket: st
     nodes = [Node(tmp_path, bucket, f"n{number}", background=True) for number in range(NODES)]
     stop = threading.Event()
     failures: list[BaseException] = []
-    counts = dict.fromkeys(("write", "restart", "clear", "read"), 0)
+    counts = dict.fromkeys(("write", "fill", "restart", "clear", "read", "parts"), 0)
     counting = threading.Lock()
 
     def count(what: str) -> None:
@@ -301,14 +385,17 @@ def test_stress_nodes_at_once_with_background_threads(tmp_path: Path, bucket: st
             counts[what] += 1
 
     def work(node: Node, generator: random.Random) -> None:
-        """One node's application: it writes, and at times runs again or clears the database, while its Sync's thread syncs."""
+        """One node's application: it writes, and at times imports large rows, runs again or clears the database, while its Sync's thread syncs."""
         try:
             while not stop.is_set():
                 node.follow_if_told()
                 roll = generator.random()
-                if roll < 0.97:
+                if roll < 0.965:
                     node.write(generator)
                     count("write")
+                elif roll < 0.97:
+                    node.fill(generator)
+                    count("fill")
                 elif roll < 0.99:
                     node.restart()
                     count("restart")
@@ -322,13 +409,21 @@ def test_stress_nodes_at_once_with_background_threads(tmp_path: Path, bucket: st
             raise
 
     def read() -> None:
-        """Reads of every node's rows while they are written and synced: none fails, and none sees a row twice."""
+        """
+        Reads of every node's rows while they are written and synced: none fails, and none sees a row twice. It
+        also looks at how many parts the snapshots have that the nodes' threads make.
+        """
         try:
+            looked = 0.0
             while not stop.is_set():
                 for node in nodes:
-                    paths = [row[0] for row in node.rows()]
-                    assert len(paths) == len(set(paths)) <= KEYS
+                    paths = node.paths()
+                    assert len(paths) == len(set(paths)) <= KEYS + BIG_KEYS
                     count("read")
+                if time.monotonic() - looked > 1.0:
+                    looked = time.monotonic()
+                    with counting:
+                        counts["parts"] = max(counts["parts"], snapshot_parts(bucket, max(node.version for node in nodes)))
                 time.sleep(0.01)
         except Exception as e:
             failures.append(e)
@@ -365,5 +460,6 @@ def test_stress_nodes_at_once_with_background_threads(tmp_path: Path, bucket: st
         node.restart()
     settle(nodes)
     verify(nodes)
+    counts["parts"] = max(counts["parts"], large_snapshot(nodes, tmp_path, bucket, random.Random(SEED)))
     print(f"{counts}, {len(expected(nodes))} rows, schema version {nodes[0].version}")
     assert counts["write"] and counts["read"]

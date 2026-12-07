@@ -20,8 +20,9 @@ A unique index that is partial or on an expression can not be covered so, and a 
 """
 
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from msqlite import Transaction
 
@@ -156,6 +157,10 @@ NOW_MS = "CAST((julianday('now') - 2440587.5) * 86400000.0 AS INTEGER)"
 # Advances the hybrid logical clock: the stamp never goes backwards, even if the wall clock does.
 TICK = f"UPDATE dsqlite_state SET counter = CASE WHEN {NOW_MS} > wall_ms THEN 0 ELSE counter + 1 END, wall_ms = MAX(wall_ms, {NOW_MS})"
 
+# Moves the hybrid logical clock up to a time and counter (the two parameters) if it is behind them: the next local
+# write then gets a stamp greater than every stamp that has that time and counter or less.
+ADVANCE = "UPDATE dsqlite_state SET wall_ms = ?1, counter = ?2 WHERE (wall_ms, counter) < (?1, ?2)"
+
 
 def quote_identifier(name: str) -> str:
     """A table, column or trigger name as SQL."""
@@ -175,11 +180,6 @@ def stamp_columns(alias: str) -> str:
 def same_stamp(a: str, b: str) -> str:
     """The condition that the rows of two table aliases have the same stamp."""
     return " AND ".join(f"{a}.{column} = {b}.{column}" for column in STAMP)
-
-
-def column_names(tx: Transaction, quoted_table: str) -> list[str]:
-    """The column names of a table, in declaration order (none if there is no such table)."""
-    return [str(row[1]) for row in tx.execute(f"PRAGMA table_info({quoted_table})").fetchall()]
 
 
 def _key_part(expression: str, real: str) -> str:
@@ -211,14 +211,28 @@ class Table:
         return quote_literal(self.name)
 
     @property
+    def shadow_name(self) -> str:
+        """The name of the table that holds this table's row images."""
+        return f"{PREFIX}image_{self.name}"
+
+    @property
     def shadow(self) -> str:
-        """The (quoted) name of the table that holds this table's row images."""
-        return quote_identifier(f"{PREFIX}image_{self.name}")
+        """The name of the shadow table (see shadow_name) as an SQL identifier."""
+        return quote_identifier(self.shadow_name)
 
     @property
     def placeholders(self) -> str:
         """One positional parameter per column."""
         return ", ".join("?" for _column in self.columns)
+
+    @property
+    def image_columns(self) -> str:
+        """The shadow table with its columns, as an INSERT names them: the change's seq, then the table's columns."""
+        return f"{self.shadow} ({SEQ}, {self.column_list()})"
+
+    def no_image(self, change: str = "c") -> str:
+        """The condition that a row of dsqlite_change (by its alias) has no row image."""
+        return f"NOT EXISTS (SELECT 1 FROM {self.shadow} AS i WHERE i.{SEQ} = {change}.seq)"
 
     def column_list(self, row: str = "") -> str:
         """The quoted column names, each prefixed with ``row`` and a dot if given."""
@@ -244,7 +258,7 @@ class Table:
 
     def image_sql(self) -> str:
         """An insert of a row image, with the change's seq and then one positional parameter per column."""
-        return f"INSERT INTO {self.shadow} ({SEQ}, {self.column_list()}) VALUES (?, {self.placeholders})"
+        return f"INSERT INTO {self.image_columns} VALUES (?, {self.placeholders})"
 
     def _log(self, row: str, op: str) -> str:
         """The trigger body that stamps and records one write of ``row``."""
@@ -252,7 +266,7 @@ class Table:
         key = self.key_expression(row, real=f"RAISE(ABORT, 'dsqlite: {REAL_KEY}')")
         body = f"    {TICK};\n    INSERT INTO dsqlite_change ({CHANGE_COLUMNS})\n        SELECT {tbl}, {key}, '{op}', {STAMP_COLUMNS}, 'local' FROM dsqlite_state;\n"
         if op == "put":
-            body += f"    INSERT INTO {self.shadow} ({SEQ}, {self.column_list()}) VALUES (last_insert_rowid(), {self.column_list(row)});\n"
+            body += f"    INSERT INTO {self.image_columns} VALUES (last_insert_rowid(), {self.column_list(row)});\n"
         return body + (
             # Delete then insert, not INSERT OR REPLACE: inside a trigger the conflict policy of the application's
             # own statement (e.g. INSERT OR IGNORE) would override it.
@@ -342,23 +356,23 @@ class Table:
         key = self.key_expression("t")
         stamp = stamp_columns("s")
         found = f"{FOUND}, s.replica"  # the stamp of a row that was found
-        is_found = f"c.wall_ms = 0 AND c.counter = 0 AND c.replica = s.replica AND NOT EXISTS (SELECT 1 FROM {self.shadow} AS i WHERE i.{SEQ} = c.seq)"
+        is_found = f"c.wall_ms = 0 AND c.counter = 0 AND c.replica = s.replica AND {self.no_image()}"
         set_stamp = ", ".join(f"{column} = s.{column}" for column in STAMP)
         unrecorded = f"NOT EXISTS (SELECT 1 FROM dsqlite_row AS r WHERE r.tbl = {tbl} AND r.key = {key})"
         # NOT IN reads the table once for all rows. NOT EXISTS (... WHERE key = r.key) would read it once per row,
         # since no index has the key expression.
         missing = f"r.tbl = {tbl} AND r.deleted = 0 AND r.key NOT IN (SELECT {key} FROM {table} AS t)"
         rewritten = f"EXISTS (SELECT 1 FROM dsqlite_row AS r WHERE r.tbl = {tbl} AND r.key = {key} AND r.deleted = 1)"
-        is_rewritten = f"c.op = 'put' AND {same_stamp('c', 's')} AND NOT EXISTS (SELECT 1 FROM {self.shadow} AS i WHERE i.{SEQ} = c.seq)"
+        is_rewritten = f"c.op = 'put' AND {same_stamp('c', 's')} AND {self.no_image()}"
         return [
             TICK,  # one stamp for the whole baseline
             # rows that exist but were never recorded: a put, its row image, and the row's winning stamp
             f"INSERT INTO dsqlite_change ({CHANGE_COLUMNS}) SELECT {tbl}, {key}, 'put', {found}, 'local' FROM {table} AS t, dsqlite_state AS s WHERE {unrecorded}",
-            f"INSERT INTO {self.shadow} ({SEQ}, {self.column_list()}) SELECT c.seq, {self.column_list('t')} FROM {table} AS t, dsqlite_state AS s JOIN dsqlite_change AS c ON c.tbl = {tbl} AND c.key = {key} AND {is_found}",
+            f"INSERT INTO {self.image_columns} SELECT c.seq, {self.column_list('t')} FROM {table} AS t, dsqlite_state AS s JOIN dsqlite_change AS c ON c.tbl = {tbl} AND c.key = {key} AND {is_found}",
             f"INSERT INTO dsqlite_row ({ROW_COLUMNS}) SELECT {tbl}, {key}, {found}, 0 FROM {table} AS t, dsqlite_state AS s WHERE {unrecorded}",
             # rows that exist but are recorded as deleted: a put now, its row image, and the row's winning stamp
             f"INSERT INTO dsqlite_change ({CHANGE_COLUMNS}) SELECT {tbl}, {key}, 'put', {stamp}, 'local' FROM {table} AS t, dsqlite_state AS s WHERE {rewritten}",
-            f"INSERT INTO {self.shadow} ({SEQ}, {self.column_list()}) SELECT c.seq, {self.column_list('t')} FROM {table} AS t, dsqlite_state AS s JOIN dsqlite_change AS c ON c.tbl = {tbl} AND c.key = {key} AND {is_rewritten}",
+            f"INSERT INTO {self.image_columns} SELECT c.seq, {self.column_list('t')} FROM {table} AS t, dsqlite_state AS s JOIN dsqlite_change AS c ON c.tbl = {tbl} AND c.key = {key} AND {is_rewritten}",
             f"UPDATE dsqlite_row AS r SET deleted = 0, {set_stamp} FROM dsqlite_state AS s WHERE r.tbl = {tbl} AND r.deleted = 1 AND r.key IN (SELECT {key} FROM {table} AS t)",
             # recorded rows that no longer exist: a delete, and the tombstone
             f"INSERT INTO dsqlite_change ({CHANGE_COLUMNS}) SELECT r.tbl, r.key, 'delete', {stamp}, 'local' FROM dsqlite_row AS r, dsqlite_state AS s WHERE {missing}",
@@ -398,16 +412,22 @@ class Table:
             ),
             (
                 "writes in the history have no row image",
-                f"SELECT c.key FROM dsqlite_change AS c WHERE c.tbl = {tbl} AND c.op = 'put' AND NOT EXISTS (SELECT 1 FROM {self.shadow} AS i WHERE i.{SEQ} = c.seq)",
+                f"SELECT c.key FROM dsqlite_change AS c WHERE c.tbl = {tbl} AND c.op = 'put' AND {self.no_image()}",
             ),
         ]
+
+
+def _table_info(tx: Transaction, name: str) -> list[Sequence[Any]]:
+    """The columns of a table, each as (cid, name, type, notnull, default, position in the primary key); none if there is no such table."""
+    info: list[Sequence[Any]] = tx.execute(f"PRAGMA table_info({quote_identifier(name)})").fetchall()
+    return info
 
 
 def read_table(tx: Transaction, name: str) -> Table:
     """Read a table's columns and primary key from the database."""
     if name.startswith(PREFIX):
         raise TableError(f'"{name}" is one of dsqlite\'s own tables')
-    info = tx.execute(f"PRAGMA table_info({quote_identifier(name)})").fetchall()  # (cid, name, type, notnull, default, position in the primary key)
+    info = _table_info(tx, name)
     if not info:
         raise TableError(f'table "{name}" does not exist')
     columns = tuple(str(row[1]) for row in info)
@@ -425,9 +445,22 @@ def table_schema(tx: Transaction, name: str) -> dict[str, object]:
     default and position in the primary key, which is what replicas must have in common, and ``sql``, the table's
     CREATE TABLE statement, for a replica to make the table from.
     """
-    info = tx.execute(f"PRAGMA table_info({quote_identifier(name)})").fetchall()  # (cid, name, type, notnull, default, position in the primary key)
+    info = _table_info(tx, name)
     sql = tx.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone()[0]
     return {"columns": [[str(row[1]), str(row[2]), int(row[3]), None if row[4] is None else str(row[4]), int(row[5])] for row in info], "sql": str(sql)}
+
+
+def same_columns(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """
+    True if two schemas (each the table_schema() of its tables, by table name) have the same tables with the same
+    columns, which is what replicas must have in common. The order that a table declares its columns in is not: rows
+    are synced by column name.
+    """
+
+    def by_name(schema: dict[str, Any]) -> dict[str, list[Any]]:
+        return {name: sorted(table["columns"], key=lambda column: str(column[0])) for name, table in schema.items()}
+
+    return by_name(a) == by_name(b)
 
 
 def _unique_indexes(tx: Transaction, name: str) -> tuple[tuple[tuple[str, str], ...], ...]:
@@ -447,10 +480,15 @@ def _unique_indexes(tx: Transaction, name: str) -> tuple[tuple[tuple[str, str], 
     return tuple(sorted(indexes))
 
 
+def _drop_triggers(tx: Transaction, names: Iterable[str]) -> None:
+    """Drop triggers, by name."""
+    for name in names:
+        tx.execute(f"DROP TRIGGER {quote_identifier(name)}")
+
+
 def remove_all(tx: Transaction) -> None:
     """Remove everything dsqlite keeps in the database: its triggers, its tables, and the record of its schema version."""
-    for name, _table_name, _sql in own_triggers(tx):
-        tx.execute(f"DROP TRIGGER {quote_identifier(name)}")
+    _drop_triggers(tx, (name for name, _table_name, _sql in own_triggers(tx)))
     tables = [str(row[0]) for row in tx.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()]
     for name in tables:
         if name.startswith(PREFIX):
@@ -471,9 +509,7 @@ def remove_unsynced(tx: Transaction, synced: Iterable[str]) -> None:
     history; what is written to them from now on is not recorded.
     """
     synced = set(synced)
-    for name, table_name, _sql in own_triggers(tx):
-        if table_name not in synced:
-            tx.execute(f"DROP TRIGGER {quote_identifier(name)}")
+    _drop_triggers(tx, (name for name, table_name, _sql in own_triggers(tx) if table_name not in synced))
 
 
 def install(tx: Transaction, table: Table) -> bool:
@@ -483,7 +519,7 @@ def install(tx: Transaction, table: Table) -> bool:
     """
     # Shadow columns have no declared type, so they store each value exactly as it is.
     tx.execute(f"CREATE TABLE IF NOT EXISTS {table.shadow} ({SEQ} INTEGER PRIMARY KEY)")
-    present = column_names(tx, table.shadow)
+    present = {str(row[1]) for row in _table_info(tx, table.shadow_name)}
     for column in table.columns:
         if column not in present:
             tx.execute(f"ALTER TABLE {table.shadow} ADD COLUMN {quote_identifier(column)}")
@@ -492,8 +528,7 @@ def install(tx: Transaction, table: Table) -> bool:
     existing = {name: sql for name, table_name, sql in own_triggers(tx) if table_name == table.name}
     if existing == wanted:
         return False
-    for name in existing:  # also those that are not wanted any more, e.g. after the table's last unique index was dropped
-        tx.execute(f"DROP TRIGGER {quote_identifier(name)}")
+    _drop_triggers(tx, existing)  # also those that are not wanted any more, e.g. after the table's last unique index was dropped
     for sql in wanted.values():
         tx.execute(sql)
     real = " OR ".join(f"typeof({quote_identifier(c)}) = 'real'" for c in table.pk)

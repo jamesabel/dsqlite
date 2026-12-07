@@ -18,14 +18,16 @@ The modules, from the data outwards:
 - ``store``: the todo table (plain msqlite, nothing about syncing)
 - ``preferences``: the stored preferences and the default database file
 - ``session``: the local database and its ``dsqlite.Sync``, which is all the syncing there is
+- ``errors``: what a request to the bucket can raise
 - ``bucket``: creating the S3 bucket when syncing found that it does not exist
 - ``logs``: logging with Balsa
 - ``instance``: one running instance per user, which a second start shows
 - ``storage``: what the list holds in the bucket, measured in the background
+- ``check``: the check of the database and the bucket, made in the background, and what it found in words
 - ``status``: how the syncing is doing, in words, for the status line
 - ``usage``: what the syncing has used of AWS and what the bucket holds, and an estimate of their cost
 - ``sync_log``: the syncs that moved data, kept in a local table
-- ``widgets``: what the user interface shares (a read-only table, a form dialog, saving and restoring where things are)
+- ``widgets``: what the user interface shares (a read-only table, a tab that is one, a form dialog, saving and restoring where things are)
 - ``dialogs``, ``usage_tab``, ``log_tab`` and ``window``: the user interface
 - ``app``: the application and its system tray icon
 """

@@ -7,6 +7,7 @@ tests are skipped unless it is installed (`uv sync --group example`).
 Every test in this file is AI-generated (Claude Code); its private helpers and constants are covered by this note.
 """
 
+import contextlib
 import getpass
 import logging
 import os
@@ -38,7 +39,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # no display is needed, a
 from PySide6.QtCore import QPoint, Qt  # noqa: E402
 from PySide6.QtGui import QColor, QIcon, QPalette  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QDialogButtonBox, QMessageBox, QPushButton  # noqa: E402
+from PySide6.QtWidgets import QApplication, QCheckBox, QDialog, QDialogButtonBox, QMessageBox, QPushButton, QTableWidget  # noqa: E402
 
 _REPOSITORY = Path(__file__).parent.parent
 sys.path.insert(0, str(_REPOSITORY))  # the example is a package in the repository (example.todo), not an installed one
@@ -84,6 +85,41 @@ def _access_denied() -> ClientError:
     return client_error("AccessDenied", 403, "CreateBucket")
 
 
+def _answer(monkeypatch: pytest.MonkeyPatch, yes: bool) -> None:
+    """From now on the user answers every question of a message box with Yes, or with No."""
+    button = QMessageBox.StandardButton.Yes if yes else QMessageBox.StandardButton.No
+    monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text: button)
+
+
+@contextlib.contextmanager
+def _run(preferences: TodoPreferences) -> Iterator[TodoWindow]:
+    """
+    A run of the application with these preferences: its window, once its syncing has stopped because the bucket
+    does not exist. The tests call refresh() themselves. Leaving the block is quitting the application.
+    """
+    todo_window = TodoWindow(preferences, QIcon())
+    todo_window._timer.stop()
+    try:
+        wait_for(lambda: todo_window._sync.failure is not None)
+        yield todo_window
+    finally:
+        todo_window.close_session()
+
+
+def _headers(table: QTableWidget) -> list[str]:
+    """The texts of a table's column headers."""
+    return [table.horizontalHeaderItem(column).text() for column in range(table.columnCount())]
+
+
+def _another_computer_adds(preferences: TodoPreferences, *titles: str) -> None:
+    """Another computer, with a database file of its own, adds items with these titles to the list and syncs."""
+    db = make_database(Path(preferences.database_file).parent, name="other")
+    store = TodoStore(db)
+    for title in titles:
+        store.add(title, "", "")
+    Sync(db, preferences.bucket, preferences.list_name, ["todo"], poll_s=60).sync()
+
+
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
 @pytest.fixture(scope="module")
 def application() -> QApplication:
@@ -108,18 +144,13 @@ def window(application: QApplication, preferences: TodoPreferences, monkeypatch:
     """The todo window, after its syncing has stopped because the bucket of the preferences does not exist."""
     # No test may open a real message box, which would wait for an answer for ever: unless a test says otherwise, the
     # offer to create the bucket is declined.
-    monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text: QMessageBox.StandardButton.No)
-    todo_window = TodoWindow(preferences, QIcon())
-    todo_window._timer.stop()  # the tests call refresh() themselves
-    try:
-        wait_for(lambda: todo_window._sync.failure is not None)
+    _answer(monkeypatch, yes=False)
+    with _run(preferences) as todo_window:
         # The syncing may have stopped before or after the window first refreshed itself, so the window may or may
         # not have asked about the bucket already (and been declined, above). Either way the test starts with a
         # failure that has not been shown, and its first refresh() asks.
         todo_window._failure_shown = False
         yield todo_window
-    finally:
-        todo_window.close_session()
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
@@ -250,7 +281,7 @@ def test_window_shows_why_the_bucket_was_not_created(window: TodoWindow, monkeyp
         raise _access_denied()
 
     monkeypatch.setattr(S3Access, "create_bucket", fail)
-    monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text: QMessageBox.StandardButton.Yes)
+    _answer(monkeypatch, yes=True)
     monkeypatch.setattr(QMessageBox, "warning", lambda parent, title, text: shown.append(text))
     window.refresh()
     assert len(shown) == 1
@@ -362,7 +393,7 @@ def test_window_shows_the_usage_of_every_session(window: TodoWindow, preferences
     before = window.usage()
     assert before.tier1_requests >= 1  # the listing that found no bucket was a request
     assert before.uploads == 0
-    monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text: QMessageBox.StandardButton.Yes)
+    _answer(monkeypatch, yes=True)
     window.refresh()  # creates the bucket and starts a new session
     window._store.add("milk", "", "")
     wait_for(lambda: window.usage().uploads == 3)  # the schema, this replica's registration and the item
@@ -430,7 +461,7 @@ def test_history_dialog_lists_the_writes_of_an_item_and_restores_one(window: Tod
     assert ItemDialog(window, item).windowTitle() == "Edit item"
     dialog = HistoryDialog(window, window._sync, item.id, window._preferences)
     table = dialog._table
-    assert [table.horizontalHeaderItem(column).text() for column in range(table.columnCount())] == list(HistoryDialog.HEADERS)
+    assert _headers(table) == list(HistoryDialog.HEADERS)
     assert [[table.item(row, column).text() for column in (1, 2, 3, 4)] for row in range(table.rowCount())] == [
         ["this computer", "written", "oat milk", "bob"],  # newest first
         ["this computer", "written", "milk", "ann"],
@@ -533,16 +564,14 @@ def test_the_selected_item_is_the_one_whose_box_is_checked(window: TodoWindow) -
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
 def test_an_empty_last_column_takes_the_width_that_is_left(window: TodoWindow) -> None:
     table = window._table
-    headers = [table.horizontalHeaderItem(column).text() for column in range(table.columnCount())]
-    assert headers == ["", "Title", "Description", "Assignee", "Created", "Modified", "Finished", ""]
+    assert _headers(table) == ["", "Title", "Description", "Assignee", "Created", "Modified", "Finished", ""]
     assert table.horizontalHeader().stretchLastSection()
     window._store.add("milk", "", "")
     window.refresh()
     assert table.item(0, table.columnCount() - 1).text() == ""  # an empty cell, which a highlight of the row covers
     assert table.columnWidth(0) < table.columnWidth(6)  # the box column is only as wide as the box
     usage_table = window._usage_tab._table
-    usage_headers = [usage_table.horizontalHeaderItem(column).text() for column in range(usage_table.columnCount())]
-    assert usage_headers == ["", "Number", "Size", "Estimated cost", ""]  # the usage table has one as well
+    assert _headers(usage_table) == ["", "Number", "Size", "Estimated cost", ""]  # the usage table has one as well
     assert usage_table.horizontalHeader().stretchLastSection()
     assert all(len(row) == 4 for row in window._usage_tab.cells())
     assert not HistoryDialog(window, window._sync, "no item", window._preferences)._table.horizontalHeader().stretchLastSection()  # a table that asks for none has none
@@ -600,10 +629,7 @@ def test_the_window_is_restored_to_where_it_was(window: TodoWindow, preferences:
     assert stored.items_columns.startswith("8:") and stored.usage_columns.startswith("5:")
     first_columns = stored.items_columns
 
-    again = TodoWindow(stored, QIcon())  # as the next run of the application
-    again._timer.stop()
-    try:
-        wait_for(lambda: again._sync.failure is not None)
+    with _run(stored) as again:  # the next run of the application; quitting it keeps where the window was too
         assert (again.geometry().width(), again.geometry().height()) == (520, 333)
         assert (again.geometry().x(), again.geometry().y()) == (140, 160)
         assert again._tabs.currentIndex() == 1
@@ -614,8 +640,6 @@ def test_the_window_is_restored_to_where_it_was(window: TodoWindow, preferences:
         again.refresh()
         assert again._table.columnWidth(1) == 211  # filling the table keeps the widths
         again._table.setColumnWidth(1, 99)
-    finally:
-        again.close_session()  # quitting keeps it too
     assert load_preferences(Path(preferences.config_dir)).items_columns != first_columns
 
 
@@ -672,15 +696,13 @@ def test_the_poll_interval_is_entered_in_seconds_minutes_or_hours(application: Q
 def test_the_sync_button_syncs_now_and_is_disabled_while_syncing_has_stopped(window: TodoWindow, preferences: TodoPreferences, monkeypatch: pytest.MonkeyPatch) -> None:
     window.refresh()
     assert not window._sync_button.isEnabled()  # the bucket does not exist, so syncing has stopped
-    monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text: QMessageBox.StandardButton.Yes)
+    _answer(monkeypatch, yes=True)
     preferences.poll_s = MAX_POLL_S  # so that only the button can make the next sync happen during the test
     window._failure_shown = False
     window.refresh()  # creates the bucket and starts a new session
     assert window._sync_button.isEnabled()
     wait_for(lambda: window.usage().tier1_requests > 0)
-    other_db = make_database(Path(preferences.database_file).parent, name="other")
-    TodoStore(other_db).add("from another computer", "", "")
-    Sync(other_db, preferences.bucket, preferences.list_name, ["todo"], poll_s=60).sync()
+    _another_computer_adds(preferences, "from another computer")
     window._sync_button.click()
     wait_for(lambda: [item.title for item in window._store.items()] == ["from another computer"])
 
@@ -743,7 +765,7 @@ def test_the_window_has_a_sync_status_line(window: TodoWindow, preferences: Todo
     window._store.add("milk", "", "")
     window.refresh()
     assert window._sync_status.text().endswith(", changes waiting to be sent")
-    monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text: QMessageBox.StandardButton.Yes)
+    _answer(monkeypatch, yes=True)
     window._failure_shown = False
     window.refresh()  # creates the bucket and starts a new session
 
@@ -768,15 +790,10 @@ def test_the_usage_table_shows_the_names_of_its_rows_in_full_unless_the_user_set
     assert table.columnWidth(0) == 31
     window.close()  # keeps the widths
 
-    again = TodoWindow(load_preferences(Path(preferences.config_dir)), QIcon())
-    again._timer.stop()
-    try:
-        wait_for(lambda: again._sync.failure is not None)
+    with _run(load_preferences(Path(preferences.config_dir))) as again:
         again.show()
         application.processEvents()
         assert again._usage_tab._table.columnWidth(0) == 31  # the user's width, not fitted again
-    finally:
-        again.close_session()
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
@@ -834,7 +851,7 @@ def test_the_status_line_says_how_long_ago_the_last_sync_was_and_what_it_was_for
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
 def test_a_manual_sync_shows_in_the_status_line(window: TodoWindow, preferences: TodoPreferences, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text: QMessageBox.StandardButton.Yes)
+    _answer(monkeypatch, yes=True)
     preferences.poll_s = MAX_POLL_S  # so that only the button makes a sync happen
     window.refresh()  # creates the bucket and starts a new session
 
@@ -925,17 +942,14 @@ def test_the_sync_log_tab_lists_the_syncs_that_sent_or_received_changes(window: 
 
     assert logged() == []  # the bucket of the window fixture does not exist: nothing has synced
     window._store.add("milk", "", "")
-    monkeypatch.setattr(QMessageBox, "question", lambda parent, title, text: QMessageBox.StandardButton.Yes)
+    _answer(monkeypatch, yes=True)
     window._failure_shown = False
     window.refresh()  # creates the bucket and starts a new session, whose first sync sends the item
     wait_for(lambda: logged() == [["at startup", "1", "0", "0", ""]])
     assert log_tab.cells()[0][0].startswith("today ")
     assert log_tab._table.item(0, 0).toolTip() == exact(window._session.log.entries()[0].synced)
 
-    other = TodoStore(make_database(tmp_path, name="other"))  # another computer adds two items
-    other.add("eggs", "", "")
-    other.add("bread", "", "")
-    Sync(other._db, preferences.bucket, preferences.list_name, ["todo"], poll_s=60).sync()
+    _another_computer_adds(preferences, "eggs", "bread")
     window.sync_now()
     wait_for(lambda: len(logged()) == 2)
     assert logged() == [["manual sync", "0", "2", "0", ""], ["at startup", "1", "0", "0", ""]]  # newest first
@@ -973,16 +987,11 @@ def test_the_sync_log_shows_its_headers_and_texts_in_full_unless_the_user_set_th
     assert table.rowCount() == 1  # the row that was measured is gone
     table.setColumnWidth(1, 61)
     window.save_layout()
-    again = TodoWindow(preferences, QIcon())  # as the next run of the application
-    again._timer.stop()
-    try:
-        wait_for(lambda: again._sync.failure is not None)
+    with _run(preferences) as again:  # the next run of the application
         again._tabs.setCurrentWidget(again._log_tab)
         again.show()
         application.processEvents()
         assert again._log_tab._table.columnWidth(1) == 61  # the user's width is kept
-    finally:
-        again.close_session()
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.

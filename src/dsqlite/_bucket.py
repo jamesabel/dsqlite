@@ -10,24 +10,24 @@ The bucket: object layout, the wire format, and write-once puts.
     <root>/snapshot-parts/<time ns>-<replica id>/<number>.json.gz    the rows of that snapshot, in parts
 
 ``<root>`` is ``<name>`` for schema version 1 and ``<name>/v<version>`` for a later one: the replicas of each version
-of the schema sync among themselves, apart from what was synced under the versions before.
+of the schema sync among themselves, apart from what was synced under the versions before. The kinds of object under
+a root are KINDS.
 
-Every object is written once and never changed. Within a version of the schema, what is deleted is what a snapshot
-has replaced: the snapshots but the newest KEPT_SNAPSHOTS (see Bucket.delete_old_snapshots()), and the change objects
-that every snapshot left includes, once they are old enough that no replica can be about to read them (see
-Bucket.collect()), and a replica's earlier acks. Registrations stay. A new version of the schema deletes everything of the earlier ones (see
-Bucket.delete_version()).
+Every object is written once and never changed (Bucket._write_new()). Within a version of the schema, what is
+deleted is what something newer has replaced: the snapshots but the newest KEPT_SNAPSHOTS (see
+Bucket.delete_old_snapshots()), the change objects that every snapshot left includes, once they are old enough that
+no replica can be about to read them (see Bucket.collect()), and a replica's earlier acks. Registrations stay. A new
+version of the schema deletes everything of the earlier ones (see Bucket.delete_version()).
 
-An object is gzipped JSON: ``format`` (FORMAT), ``kind`` ("schema", "replica", "changes", "snapshot" or
-"snapshot-part", "retired" or "ack"), ``replica`` (the replica that wrote it) and what the kind needs. A change in it is the dict of
-to_wire().
+An object is gzipped JSON: ``format`` (FORMAT), ``kind`` ("schema", "replica", "retired", "ack", "changes",
+"snapshot" or "snapshot-part"), ``replica`` (the replica that wrote it, or for "retired" the one it is about) and
+what the kind needs. A change in it is the dict of to_wire().
 
 A snapshot is written in parts of about SNAPSHOT_PART_BYTES, so that neither its writer nor its reader holds the
 database in memory, and then its object under ``snapshots/``, which has the positions and the number of parts: a
 snapshot is there once it is complete.
 """
 
-import contextlib
 import gzip
 import json
 import logging
@@ -38,15 +38,17 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
-from awsimple import BucketNotFound, S3Access, S3ObjectAlreadyExists, S3RequestTier
+from awsimple import BucketNotFound, S3Access, S3ListedObject, S3ObjectAlreadyExists, S3RequestTier
 from botocore.exceptions import ClientError
 
-from ._types import Change, DSQLiteError, Stamp, Stored, Usage
+from ._aws import is_denied, is_no_bucket
+from ._types import BucketNotFoundError, Change, FormatError, ReplicaIdConflictError, Stamp, Stored, Usage
 
 # 2: snapshots are in parts, and change objects are deleted (dsqlite 0.4.0). A dsqlite that knows only format 1 would
 # miss deleted changes without noticing, so it is stopped by every object: it raises FormatError.
 FORMAT = 2
 SUFFIX = ".json.gz"
+KINDS = ("replicas", "changes", "snapshots", "snapshot-parts", "acks")  # what a root has: the key of each object starts with <root>/<kind>/
 # A new replica reads only the newest snapshot. The one before it is kept for a replica that is reading it when the
 # next is uploaded.
 KEPT_SNAPSHOTS = 2
@@ -54,17 +56,6 @@ SNAPSHOT_PART_BYTES = 8 * 1024 * 1024  # of the rows of a part, about, before th
 RETIRED = ".retired"  # what the key of a retirement has after the replica id
 
 log = logging.getLogger("dsqlite")
-
-
-class ReplicaIdConflictError(DSQLiteError):
-    """
-    The bucket already holds a different object under this replica's id. Two databases are using one replica id,
-    which happens when a database file is copied: call Sync.new_replica_id() on the copy.
-    """
-
-
-class BucketNotFoundError(DSQLiteError):
-    """The S3 bucket does not exist. dsqlite does not create it: the application or its user does."""
 
 
 @dataclass(frozen=True)
@@ -75,10 +66,6 @@ class Ack:
     clock: tuple[int, int]  # the time and counter of its hybrid logical clock then: it had no greater stamp
     seq: int  # the last seq of its local history then
     at: float  # when it wrote this (time.time() there)
-
-
-class FormatError(DSQLiteError):
-    """A bucket object was written by a newer dsqlite than this one."""
 
 
 # the wire format
@@ -143,6 +130,16 @@ def _changes(payload: dict[str, Any]) -> list[Change]:
     return [from_wire(wire) for wire in payload["changes"]]
 
 
+def _positions(payload: dict[str, Any]) -> dict[str, int]:
+    """The positions of a "snapshot" or "ack" payload: per replica, a seq of its changes."""
+    return {str(replica): int(seq) for replica, seq in payload["positions"].items()}
+
+
+def _stem(key: str) -> str:
+    """What a key has after its last "/", without the suffix: the part that names the object among those of its kind."""
+    return key.rsplit("/", 1)[-1].removesuffix(SUFFIX)
+
+
 def _size(change: Change) -> int:
     """About how many bytes a change is in an object before it is compressed. Only text and blobs are measured."""
     values = () if change.row is None else change.row.values()
@@ -180,7 +177,7 @@ class Bucket:
             raise ValueError(f"schema_version must be 1 or greater, got {schema_version!r}")
         self._bucket = bucket
         self._name = name
-        self._root = name if schema_version == 1 else f"{name}/v{schema_version}"
+        self._schema_version = schema_version
         self._aws = aws
         self._thread = threading.local()  # awsimple wants one S3Access per thread
         self._lock = threading.Lock()  # guards what usage() reads, which every thread adds to
@@ -206,54 +203,43 @@ class Bucket:
         except BucketNotFound as e:  # awsimple, from a listing
             raise BucketNotFoundError(f'the S3 bucket "{self._bucket}" does not exist') from e
         except ClientError as e:  # S3 itself, from a read or a write
-            if e.response.get("Error", {}).get("Code") != "NoSuchBucket":
+            if not is_no_bucket(e):
                 raise
             raise BucketNotFoundError(f'the S3 bucket "{self._bucket}" does not exist') from e
 
     # keys
 
-    def _prefix(self, kind: str) -> str:
-        """The start of the keys of this database's objects of a kind: "replicas", "changes" or "snapshots"."""
-        return f"{self._root}/{kind}/"
+    def _root(self, version: int | None = None) -> str:
+        """Where a version of the schema syncs (see the module docstring); the default is this Bucket's own version."""
+        version = self._schema_version if version is None else version
+        return self._name if version == 1 else f"{self._name}/v{version}"
 
-    # the schema
+    def _prefix(self, kind: str, version: int | None = None) -> str:
+        """The start of the keys of this database's objects of a kind (one of KINDS), of a version of the schema (the default is this Bucket's own)."""
+        return f"{self._root(version)}/{kind}/"
+
+    def _replica_prefix(self, kind: str, replica: str) -> str:
+        """The start of the keys of a replica's objects of a kind that has many per replica: "changes" or "acks"."""
+        return f"{self._prefix(kind)}{replica}/"
+
+    @property
+    def _schemas_prefix(self) -> str:
+        """The start of the keys of the schema objects, which are outside the roots: one per version."""
+        return f"{self._name}/schemas/"
 
     def _schema_key(self, version: int) -> str:
         """The key of the schema object of a version. The version is zero-padded, so the keys list in version order."""
-        return f"{self._name}/schemas/{version:010d}{SUFFIX}"
-
-    def schema_versions(self) -> list[int]:
-        """The versions of the schema that the bucket has, in order."""
-        prefix = f"{self._name}/schemas/"
-        return [int(key.removeprefix(prefix).removesuffix(SUFFIX)) for key in self._keys(prefix)]
-
-    def put_schema(self, replica: str, version: int, tables: dict[str, Any], replaces: list[int]) -> None:
-        """
-        Write the schema of a version, unless the bucket has that version already: the first replica to write it has
-        settled it, and the others compare theirs with it (get_schema()). ``replaces`` is the earlier versions that
-        the bucket had something of when this one was written, which is where a program that still runs one of
-        them may write after they are deleted.
-        """
-        data = dump(_payload("schema", replica, version=version, tables=tables, replaces=replaces))
-        try:
-            with self._found():
-                self.s3.write_bytes(data, self._schema_key(version), overwrite=False)
-        except S3ObjectAlreadyExists:
-            return
-        with self._lock:
-            self._uploaded_bytes += len(data)
-
-    def get_schema(self, version: int) -> tuple[dict[str, Any], list[int]]:
-        """The schema of a version, by table (see table_schema() in _sql.py), and the versions it replaced (see put_schema())."""
-        payload = self._get(self._schema_key(version))
-        tables: dict[str, Any] = payload["tables"]
-        return tables, [int(replaced) for replaced in payload.get("replaces", ())]  # a schema written by dsqlite 0.3.0 does not say
+        return f"{self._schemas_prefix}{version:010d}{SUFFIX}"
 
     def _changes_key(self, replica: str, seq: int) -> str:
         """The key of the change object of a replica that starts with a seq. The seq is zero-padded, so the keys list in seq order."""
-        return f"{self._prefix('changes')}{replica}/{seq:020d}{SUFFIX}"
+        return f"{self._replica_prefix('changes', replica)}{seq:020d}{SUFFIX}"
 
-    # reading and writing objects
+    def _parts_prefix(self, key: str) -> str:
+        """The start of the keys of the parts of the snapshot ``key``."""
+        return f"{self._prefix('snapshot-parts')}{_stem(key)}/"
+
+    # reading, listing, writing and deleting objects: every request to S3 is made here
 
     def _get(self, key: str) -> dict[str, Any]:
         """The payload of an object."""
@@ -266,18 +252,95 @@ class Bucket:
             keys: list[str] = self.s3.keys(prefix, **listing)
         return keys
 
-    def _put_once(self, key: str, payload: dict[str, Any]) -> None:
-        """Write an object that must not exist yet, or must already hold exactly this payload (a repeated push)."""
-        data = dump(payload)
+    def _objects(self, prefix: str) -> dict[str, S3ListedObject]:
+        """The objects whose keys start with a prefix, by key, each with what a listing says of it: its size and when it was written."""
+        with self._found():
+            objects: dict[str, S3ListedObject] = self.s3.list_objects(prefix)
+        return objects
+
+    def _write_new(self, key: str, data: bytes) -> bool:
+        """
+        Write an object unless there is one with the key already, which S3 decides: no object is ever overwritten.
+        Returns False if there was one. The bytes are sent, and so counted, in either case.
+        """
         try:
             with self._found():
                 self.s3.write_bytes(data, key, overwrite=False)
+            written = True
         except S3ObjectAlreadyExists:
-            # The format is left out: the push may be one that an earlier dsqlite started.
-            if {**self._get(key), "format": FORMAT} != load(data):
-                raise ReplicaIdConflictError(f"s3://{self._bucket}/{key} already exists with different content") from None
+            written = False
         with self._lock:
-            self._uploaded_bytes += len(data)  # sent in either case
+            self._uploaded_bytes += len(data)
+        return written
+
+    def _put_once(self, key: str, payload: dict[str, Any]) -> None:
+        """Write an object that must not exist yet, or must already hold exactly this payload (a repeated push)."""
+        data = dump(payload)
+        # The format is left out of the comparison: the push may be one that an earlier dsqlite started.
+        if not self._write_new(key, data) and {**self._get(key), "format": FORMAT} != load(data):
+            raise ReplicaIdConflictError(f"s3://{self._bucket}/{key} already exists with different content")
+
+    def _delete(self, keys: list[str], what: str) -> bool:
+        """
+        Delete objects. Returns False, with a warning that names ``what`` they are, if these credentials may not
+        delete (no ``s3:DeleteObject``): that is not a fault of the syncing, and the objects stay.
+        """
+        try:
+            for key in keys:
+                with self._found():
+                    self.s3.delete_object(key)
+        except ClientError as e:
+            if not is_denied(e):
+                raise
+            log.warning(f"{what} in s3://{self._bucket}/{self._name}/ were not deleted, AWS does not allow these credentials to (s3:DeleteObject): {e}")
+            return False
+        return True
+
+    # the schema
+
+    def schema_versions(self) -> list[int]:
+        """The versions of the schema that the bucket has, in order."""
+        return [int(_stem(key)) for key in self._keys(self._schemas_prefix)]
+
+    def put_schema(self, replica: str, version: int, tables: dict[str, Any], replaces: list[int]) -> None:
+        """
+        Write the schema of a version, unless the bucket has that version already: the first replica to write it has
+        settled it, and the others compare theirs with it (get_schema()). ``replaces`` is the earlier versions that
+        the bucket had something of when this one was written, which is where a program that still runs one of
+        them may write after they are deleted.
+        """
+        self._write_new(self._schema_key(version), dump(_payload("schema", replica, version=version, tables=tables, replaces=replaces)))
+
+    def get_schema(self, version: int) -> tuple[dict[str, Any], list[int]]:
+        """The schema of a version, by table (see table_schema() in _sql.py), and the versions it replaced (see put_schema())."""
+        payload = self._get(self._schema_key(version))
+        tables: dict[str, Any] = payload["tables"]
+        return tables, [int(replaced) for replaced in payload.get("replaces", ())]  # a schema written by dsqlite 0.3.0 does not say
+
+    def swept_versions(self, replaced: Iterable[int]) -> set[int]:
+        """
+        The earlier versions of the schema that a program may still write under, although they are deleted: those
+        that this version replaced (``replaced``, from its schema in the bucket, see get_schema()), whose programs
+        may have been in a sync when it did, and version 1, which is where a dsqlite from before the schema was in
+        the bucket writes whatever the bucket has. What is found there is useless, and nothing else deletes it.
+        """
+        return {version for version in (*replaced, 1) if version < self._schema_version}
+
+    def has_objects(self, version: int) -> bool:
+        """True if a replica has registered under a version of the schema, which the first to sync anything does."""
+        return bool(self._keys(self._prefix("replicas", version)))
+
+    def version_keys(self, version: int) -> list[str]:
+        """The keys of everything that is synced under a version of the schema: the objects of every kind (KINDS) under its root."""
+        return [key for kind in KINDS for key in self._keys(self._prefix(kind, version))]
+
+    def delete_version(self, version: int) -> bool:
+        """
+        Delete everything that was synced under an earlier version of the schema (see version_keys()), and last its
+        schema, so that a deletion that did not finish is seen and finished by the next replica. A schema change
+        makes all of it useless. Returns False if these credentials may not delete.
+        """
+        return self._delete([*self.version_keys(version), self._schema_key(version)], f"the objects of schema version {version}")
 
     # replicas
 
@@ -291,15 +354,15 @@ class Bucket:
 
     def members(self) -> tuple[list[str], set[str]]:
         """The ids of the replicas that have registered, and of those that are retired (see retire()): one listing."""
-        prefix = self._prefix("replicas")
-        names = [key.removeprefix(prefix).removesuffix(SUFFIX) for key in self._keys(prefix)]
+        names = [_stem(key) for key in self._keys(self._prefix("replicas"))]
         return [name for name in names if not name.endswith(RETIRED)], {name.removesuffix(RETIRED) for name in names if name.endswith(RETIRED)}
 
     def retire(self, replica: str, by: str) -> None:
-        """Record that a replica is retired: it syncs no more, and the others do not wait for it to apply what they have."""
-        data = dump(_payload("retired", replica, by=by))
-        with contextlib.suppress(S3ObjectAlreadyExists), self._found():  # retired already, by whichever replica
-            self.s3.write_bytes(data, f"{self._prefix('replicas')}{replica}{RETIRED}{SUFFIX}", overwrite=False)
+        """
+        Record that a replica is retired: it syncs no more, and the others do not wait for it to apply what they
+        have. ``by`` is the replica that says so. One that is retired already, by whichever replica, stays as it is.
+        """
+        self._write_new(f"{self._prefix('replicas')}{replica}{RETIRED}{SUFFIX}", dump(_payload("retired", replica, by=by)))
 
     # acks
 
@@ -308,7 +371,7 @@ class Bucket:
         Write what a replica has applied (see Ack), for the others to know what every replica has. Its earlier
         ones are deleted, if these credentials may delete: only the newest counts.
         """
-        prefix = f"{self._prefix('acks')}{replica}/"
+        prefix = self._replica_prefix("acks", replica)
         earlier = self._keys(prefix)
         self._put_once(f"{prefix}{time.time_ns():020d}{SUFFIX}", _payload("ack", replica, positions=positions, clock=list(clock), seq=seq))
         self._delete(earlier, "earlier acks")
@@ -322,9 +385,8 @@ class Bucket:
         acks = {}
         for replica, key in newest.items():
             payload = self._get(key)
-            positions = {str(peer): int(seq) for peer, seq in payload["positions"].items()}
-            at = int(key.rsplit("/", 1)[1].removesuffix(SUFFIX)) / 1e9
-            acks[replica] = Ack(positions, (int(payload["clock"][0]), int(payload["clock"][1])), int(payload["seq"]), at)
+            clock = (int(payload["clock"][0]), int(payload["clock"][1]))
+            acks[replica] = Ack(_positions(payload), clock, int(payload["seq"]), at=int(_stem(key)) / 1e9)
         return acks
 
     # changes
@@ -339,7 +401,26 @@ class Bucket:
 
     def changes_after(self, replica: str, last_seq: int) -> list[str]:
         """The keys of a replica's change objects that start after a seq, in order."""
-        return self._keys(f"{self._prefix('changes')}{replica}/", start_after=self._changes_key(replica, last_seq))
+        return self._keys(self._replica_prefix("changes", replica), start_after=self._changes_key(replica, last_seq))
+
+    @staticmethod
+    def first_seq(key: str) -> int:
+        """The seq of the first change of a change object, which its key ends with."""
+        return int(_stem(key))
+
+    def get_changes(self, key: str) -> tuple[list[Change], int]:
+        """The changes of a change object, and the seq of its last one."""
+        payload = self._get(key)
+        return _changes(payload), int(payload["last_seq"])
+
+    def all_changes(self, replicas: Iterable[str]) -> Iterator[tuple[str, str, list[Change]]]:
+        """
+        Every change object of these replicas that the bucket has, each as the replica, the object's key and its
+        changes, a replica at a time and in seq order. It reads each object (a request each) as it is asked for.
+        """
+        for replica in replicas:
+            for key in self.changes_after(replica, 0):
+                yield replica, key, self.get_changes(key)[0]
 
     def collect(self, keep_s: float) -> int:
         """
@@ -348,8 +429,9 @@ class Bucket:
         Returns how many were deleted.
 
         A replica that is running has applied an object of that age long ago. One that has not pulled for half as
-        long starts from the newest snapshot again (Sync._pull()), which has what the deleted objects had. The age
-        is S3's time of the upload against this computer's clock, which may therefore be wrong by half of ``keep_s``.
+        long starts from the newest snapshot again (Sync._from_snapshot()), which has what the deleted objects had.
+        The age is S3's time of the upload against this computer's clock, which may therefore be wrong by half of
+        ``keep_s``.
 
         Credentials that may not delete are a warning, as for old snapshots.
         """
@@ -364,26 +446,11 @@ class Bucket:
         old: list[str] = []
         for replica, last_seq in sorted(included.items()):
             if last_seq:
-                with self._found():
-                    listed = self.s3.list_objects(f"{self._prefix('changes')}{replica}/")
+                listed = self._objects(self._replica_prefix("changes", replica))
                 old += [key for key, found in listed.items() if self.first_seq(key) <= last_seq and found.mtime.timestamp() <= before]
         return len(old) if self._delete(old, "old change objects") else 0
 
-    @staticmethod
-    def first_seq(key: str) -> int:
-        """The seq of the first change of a change object, which its key ends with."""
-        return int(key.rsplit("/", 1)[1].removesuffix(SUFFIX))
-
-    def get_changes(self, key: str) -> tuple[list[Change], int]:
-        """The changes of a change object, and the seq of its last one."""
-        payload = self._get(key)
-        return _changes(payload), int(payload["last_seq"])
-
     # snapshots
-
-    def _parts_prefix(self, key: str) -> str:
-        """The start of the keys of the parts of the snapshot ``key``."""
-        return f"{self._prefix('snapshot-parts')}{key.removeprefix(self._prefix('snapshots')).removesuffix(SUFFIX)}/"
 
     def put_snapshot(self, replica: str, changes: Iterable[Change], positions: dict[str, int]) -> str:
         """
@@ -397,10 +464,14 @@ class Bucket:
         key = f"{self._prefix('snapshots')}{time.time_ns():020d}-{replica}{SUFFIX}"
         parts = 0
         for part in _parts(changes, SNAPSHOT_PART_BYTES):
-            self._put_once(f"{self._parts_prefix(key)}{parts:06d}{SUFFIX}", _payload("snapshot-part", replica, part))
+            self._put_once(self._part_key(key, parts), _payload("snapshot-part", replica, part))
             parts += 1
         self._put_once(key, _payload("snapshot", replica, positions=positions, parts=parts))
         return key
+
+    def _part_key(self, key: str, number: int) -> str:
+        """The key of a part of the snapshot ``key``, by its number, from 0. The number is zero-padded, so the parts list in order."""
+        return f"{self._parts_prefix(key)}{number:06d}{SUFFIX}"
 
     def read_snapshot(self, key: str) -> tuple[dict[str, int], Iterator[list[Change]]]:
         """
@@ -408,11 +479,14 @@ class Bucket:
         when it is asked for.
         """
         payload = self._get(key)
-        positions = {str(replica): int(seq) for replica, seq in payload["positions"].items()}
         if "changes" in payload:  # written by a dsqlite before 0.4.0, as one object
-            return positions, iter([_changes(payload)])
-        prefix = self._parts_prefix(key)
-        return positions, (_changes(self._get(f"{prefix}{part:06d}{SUFFIX}")) for part in range(int(payload["parts"])))
+            return _positions(payload), iter([_changes(payload)])
+        return _positions(payload), (_changes(self._get(self._part_key(key, part))) for part in range(int(payload["parts"])))
+
+    def newest_snapshot(self) -> str | None:
+        """The key of the newest snapshot, or None if there is no snapshot."""
+        keys = self._keys(self._prefix("snapshots"))
+        return keys[-1] if keys else None
 
     def delete_old_snapshots(self) -> int:
         """
@@ -422,57 +496,18 @@ class Bucket:
         A snapshot's own object goes before its parts, so that none is found that lacks parts. The parts of every
         snapshot older than the oldest that is kept go, which includes those of an upload that did not finish.
 
-        Credentials that may not delete (no ``s3:DeleteObject``) are not a fault of the syncing: it is a warning,
-        the snapshots stay, and nothing is deleted.
+        Credentials that may not delete are a warning (see _delete()): the snapshots stay.
         """
-        prefix = self._prefix("snapshots")
-        snapshots = self._keys(prefix)
+        snapshots = self._keys(self._prefix("snapshots"))
         old, kept = snapshots[:-KEPT_SNAPSHOTS], snapshots[-KEPT_SNAPSHOTS:]
         parts = [key for key in self._keys(self._prefix("snapshot-parts")) if kept and key < self._parts_prefix(kept[0])]
         return len(old) if self._delete([*old, *parts], "old snapshots") else 0
-
-    def _delete(self, keys: list[str], what: str) -> bool:
-        """Delete objects. Returns False, with a warning that names ``what`` they are, if these credentials may not delete."""
-        try:
-            for key in keys:
-                with self._found():
-                    self.s3.delete_object(key)
-        except ClientError as e:
-            if e.response.get("Error", {}).get("Code") != "AccessDenied":
-                raise
-            log.warning(f"{what} in s3://{self._bucket}/{self._name}/ were not deleted, AWS does not allow these credentials to (s3:DeleteObject): {e}")
-            return False
-        return True
-
-    def has_objects(self, version: int) -> bool:
-        """True if a replica has registered under a version of the schema, which the first to sync anything does."""
-        root = self._name if version == 1 else f"{self._name}/v{version}"
-        return bool(self._keys(f"{root}/replicas/"))
-
-    def delete_version(self, version: int) -> bool:
-        """
-        Delete everything that was synced under an earlier version of the schema: its registrations, change objects
-        and snapshots, and last its schema, so that a deletion that did not finish is seen and finished by the next
-        replica. A schema change makes all of it useless. Returns False if these credentials may not delete.
-        """
-        return self._delete([*self.version_keys(version), self._schema_key(version)], f"the objects of schema version {version}")
-
-    def version_keys(self, version: int) -> list[str]:
-        """The keys of everything that is synced under a version of the schema: its registrations, change objects, snapshots and acks."""
-        root = self._name if version == 1 else f"{self._name}/v{version}"
-        return [key for kind in ("replicas", "changes", "snapshots", "snapshot-parts", "acks") for key in self._keys(f"{root}/{kind}/")]
-
-    def newest_snapshot(self) -> str | None:
-        """The key of the newest snapshot, or None if there is no snapshot."""
-        keys = self._keys(self._prefix("snapshots"))
-        return keys[-1] if keys else None
 
     # usage
 
     def stored(self) -> Stored:
         """What this database holds in the bucket (see Stored). It lists the database's objects: a request per 1000 of them."""
-        with self._found():
-            objects = self.s3.list_objects(f"{self._name}/")
+        objects = self._objects(f"{self._name}/")
         return Stored(objects=len(objects), size=sum(listed.size for listed in objects.values()))
 
     def usage(self) -> Usage:

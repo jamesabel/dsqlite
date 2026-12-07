@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A database that joined with rows which the other replicas had newer writes of, and that wrote nothing after
+  it, kept every replica from forgetting deletes until it did write: it said that it had pushed a change which it
+  never sends.
+- `Sync.retire()` is counted in `Sync.usage` like any other upload.
+
+### Changed
+
+- `Sync.retire()` raises `ValueError` for a replica id that has not synced the database, instead of recording a
+  retirement that retires nothing.
+- `Sync(...)` refuses a `local_poll_s` that is not greater than 0 and a negative `snapshot_every` with
+  `ValueError`, and says what is wrong with its arguments before it does anything to the database.
+- The code is in more modules, with what was repeated in one place each (the requests to S3, the keys of the
+  bucket, the reads and writes of dsqlite's own state, what a refusal by AWS means). The triggers and the objects
+  in the bucket are unchanged. `ReplicaIdConflictError`, `BucketNotFoundError` and `FormatError` are imported
+  from `dsqlite` as before.
+- The stress test syncs a large database: rows of 1 to 2 MiB, so that snapshots are in several parts and a new
+  replica starts from one. The tests share more helpers.
+
 ## 0.4.0 (2026-12-06)
 
 Every computer must run this version: an earlier dsqlite stops with `FormatError` when it reads what this one

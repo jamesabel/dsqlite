@@ -25,6 +25,11 @@ def make(tmp_path: Path, name: str = "a") -> tuple[Database, Local]:
     return db, Local(db, ["files"])
 
 
+def ops(local: Local, table: str, pk: object) -> list[str]:
+    """What each write in the history of a row was, oldest first: "put" or "delete"."""
+    return [change.op for change in local.history(table, pk)]  # type: ignore[arg-type]
+
+
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
 def test_every_write_is_recorded_with_its_row_image(tmp_path: Path) -> None:
     db, local = make(tmp_path)
@@ -85,8 +90,8 @@ def test_values_round_trip_exactly(tmp_path: Path) -> None:
 def test_changing_the_primary_key_deletes_the_old_key(tmp_path: Path) -> None:
     db, local = make(tmp_path)
     execute(db, "INSERT INTO files (path, size) VALUES ('old', 1)", "UPDATE files SET path = 'new' WHERE path = 'old'")
-    assert [change.op for change in local.history("files", "old")] == ["put", "delete"]
-    assert [change.op for change in local.history("files", "new")] == ["put"]
+    assert ops(local, "files", "old") == ["put", "delete"]
+    assert ops(local, "files", "new") == ["put"]
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
@@ -337,9 +342,9 @@ def test_a_replace_of_the_same_row_and_writes_that_replace_nothing_record_no_del
     with pytest.raises(sqlite3.IntegrityError), db.write() as tx:
         tx.execute("INSERT INTO users VALUES ('f', 'a@x', 'Fay', 'F')")  # refused
     assert table_keys(db) == live_keys(db) == sorted(key_of((pk,)) for pk in ("a", "c", "e"))
-    assert [change.op for change in local.history("users", "a")] == ["put", "put", "put"]
-    assert [change.op for change in local.history("users", "c")] == ["put"]
-    assert [change.op for change in local.history("users", "d")] == ["put", "delete"]  # the old key of e
+    assert ops(local, "users", "a") == ["put", "put", "put"]
+    assert ops(local, "users", "c") == ["put"]
+    assert ops(local, "users", "d") == ["put", "delete"]  # the old key of e
     assert local.history("users", "b") == local.history("users", "f") == []
 
 
@@ -442,11 +447,32 @@ def test_what_was_written_without_triggers_is_recorded_when_they_are_put_back(tm
     with db.write() as tx:
         tx.executemany("INSERT INTO files (path) VALUES (?)", [("kept",), ("deleted",)])
     execute(db, "DROP TRIGGER dsqlite_files_delete", "DROP TRIGGER dsqlite_files_insert", "DELETE FROM files WHERE path = 'deleted'", "INSERT INTO files (path) VALUES ('added')")
-    assert [change.op for change in local.history("files", "deleted")] == ["put"]
+    assert ops(local, "files", "deleted") == ["put"]
     again = Local(db, ["files"])
-    assert [change.op for change in again.history("files", "deleted")] == ["put", "delete"]
-    assert [change.op for change in again.history("files", "added")] == ["put"]
-    assert [change.op for change in again.history("files", "kept")] == ["put"]
+    assert ops(again, "files", "deleted") == ["put", "delete"]
+    assert ops(again, "files", "added") == ["put"]
+    assert ops(again, "files", "kept") == ["put"]
     assert rows(db) == [("added", None, None, None), ("kept", None, None, None)]
     for statement in again.tables["files"].baseline_sql()[-2:]:  # the two that look for recorded rows that are gone
         assert "CORRELATED" not in plan(db, statement)  # the table is read once, not once per recorded row
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_a_change_that_is_never_sent_is_not_the_position_that_a_replica_says_it_has_pushed(tmp_path: Path) -> None:
+    db, local = make(tmp_path)
+    execute(db, "INSERT INTO files (path, size) VALUES ('a', 1)")
+    # Its first pull gives it a later write of the row, so its own is not the row's state, and is not sent.
+    later = Stamp(10**13, 0, "peer")
+    local.apply([Change("files", key_of(("a",)), "put", later, {"path": "a", "size": 2, "mtime": None, "digest": None})], {"peer": 4}, seen=True)
+    assert local.reconcile((later.wall_ms, later.counter), started=1.0) == 0
+    first, last = local.start_push() or (0, 0)
+    assert local.local_changes(first, last) == []  # so no object is uploaded for it
+    local.finish_push(last, uploaded=False)
+    applied = local.applied()
+    # No other replica can get to a position that no object has: saying it would keep them all from forgetting deletes.
+    assert applied.positions == {"peer": 4} and not applied.unpushed
+    execute(db, "INSERT INTO files (path, size) VALUES ('b', 1)")
+    first, last = local.start_push() or (0, 0)
+    assert [change.key for change in local.local_changes(first, last)] == [key_of(("b",))]
+    local.finish_push(last)
+    assert local.applied().positions == {"peer": 4, local.replica: last}

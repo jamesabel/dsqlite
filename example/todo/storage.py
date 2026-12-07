@@ -4,12 +4,10 @@ import logging
 import threading
 import time
 
-from awsimple import AWSimpleException
-from botocore.exceptions import BotoCoreError, ClientError
-
-from dsqlite import BucketNotFoundError, Stored, Sync
+from dsqlite import Stored, Sync
 
 from .constants import APPLICATION_NAME
+from .errors import BUCKET_ERRORS
 
 CHECK_S = 2.0  # seconds between looking whether this computer has transferred anything since the last measurement
 MEASURE_S = 600.0  # seconds between measurements when it has not: other computers write to the bucket too
@@ -49,7 +47,7 @@ class StorageMeter(threading.Thread):
         """Ask S3 once. If it can not be asked (offline, or the bucket does not exist), what was measured before stays."""
         try:
             self.stored = self._sync.stored()
-        except (BotoCoreError, ClientError, AWSimpleException, BucketNotFoundError) as e:
+        except BUCKET_ERRORS as e:
             log.info(f"the storage of the list was not measured: {e!r}")
 
     def stop(self) -> None:

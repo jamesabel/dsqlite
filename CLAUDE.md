@@ -22,7 +22,7 @@ at `../msqlite` and `../awsimple`):
 uv sync --no-build                 # wheels only; the venv must be a released Python (see below)
 uv run pytest                      # all tests, AWS mocked with moto
 uv run pytest test_dsqlite/test_sync.py::test_a_write_reaches_the_other_replica
-uv run pytest -m "not stress"      # without the stress test, which takes about a minute (see below)
+uv run pytest -m "not stress"      # without the stress test, which takes a minute and a half (see below)
 uv run ruff check src test_dsqlite example
 uv run ruff format src test_dsqlite example
 uv run mypy                        # strict, src/dsqlite only
@@ -33,7 +33,9 @@ uv run --group example python -m example.todo   # the PySide6 todo list example,
 - Tests set `AWSIMPLE_USE_MOTO_MOCK=1` in `test_dsqlite/conftest.py` before awsimple is imported. An autouse fixture
   fails any test that produces an error-level log record.
 - What the test modules share is in `test_dsqlite/helpers.py` (`make_database()`, whose databases an autouse fixture
-  closes, `execute()`, `rows()`, `wait_for()`, `client_error()`, `offline_error()`) and `conftest.py` (fixtures).
+  closes, `execute()`, `rows()`, `wait_for()`, `client_error()`, `offline_error()`, `FILES_SCHEMA`, `FAST`, `WOKEN`) and
+  `conftest.py` (fixtures). `test_sync.py` has its own (`Replica`, `sync_all()`, `assert_consistent()`, `keys()`,
+  `read_object()`, `fail_requests()`, `calls()`, `copy_of()`): look there before repeating a sequence in a test.
 - The stress test (`test_dsqlite/test_stress.py`, marker `stress`) is part of a local `uv run pytest` and is
   skipped in CI (the owner, 2026-12-06), by the environment variable `CI` that GitHub Actions sets: nodes that write, sync, restart, crash in a push, join late and clear the database at random, in turn
   and at once with background threads, checked against an oracle and `Sync.check()`. `DSQLITE_STRESS_S` is the
@@ -41,7 +43,10 @@ uv run --group example python -m example.todo   # the PySide6 todo list example,
   its seed), `DSQLITE_STRESS_NODES` the number of nodes (default 5). Run it after a change to the syncing. The nodes taken in
   turn have `keep_changes_s=0`, so every snapshot deletes change objects; those with threads must not (see below).
   With 0, what a node wrote before its first sync counts as written at that sync (`Node._written_again()`). A
-  failure prints every node's history of the rows that differ.
+  failure prints every node's history of the rows that differ. The database is large for much of a run: `BIG_KEYS`
+  rows of `BIG_CHARS` characters (1 to 2 MiB) that a node writes at once (`Node.fill()`) and singly, so snapshots
+  are in several parts (a run prints the most it saw) and each test ends with one that must be, from which a new
+  node starts (`large_snapshot()`). The oracle and the output have a long text as its length and checksum (`brief()`).
 - mypy's compiled extension crashes on import under a pre-release interpreter. If `uv run mypy` exits with an access
   violation, check `uv run python -VV` and recreate the venv on a released Python
   (`uv venv --clear --python <path to python 3.15.x>`).
@@ -54,12 +59,19 @@ uv run --group example python -m example.todo   # the PySide6 todo list example,
 
 ## Architecture
 
-Three layers, each in one module of `src/dsqlite/`:
+Three layers, in the modules of `src/dsqlite/`:
 
 - `_sql.py` and `_local.py` (`Local`): everything in the local database, with no network. `_sql.py` generates SQL
-  text; `_local.py` runs it.
-- `_bucket.py` (`Bucket`): object layout, wire format and write-once puts.
-- `_sync.py` (`Sync`, the public class, and `_Worker`, its background thread): push, pull, snapshots, notifications.
+  text; `_local.py` runs it. `dsqlite_state` is read and written through `_state()`/`_set_state()` (in a
+  transaction that does more) and `Local._get()`/`Local._set()`.
+- `_bucket.py` (`Bucket`): object layout, wire format and write-once puts. Every S3 request is made by one of
+  `_get()`, `_keys()`, `_objects()`, `_write_new()` and `_delete()`, and every key is built by one of the key
+  methods; `_aws.py` is the one place that reads the code of a `ClientError`.
+- `_sync.py` (`Sync`, the public class): push, pull, snapshots, acks, the schema. `_worker.py` (`Worker`) is its
+  background thread and the notifications, and `_check.py` (`BucketCheck`) the bucket half of `Sync.check()`.
+
+`_types.py` has every value and exception that an application sees. Look for an existing helper before writing a
+query of `dsqlite_state`, a key, or a request: the code is kept free of repetition (the owner, 2026-12-06).
 
 ### Local state
 
@@ -119,11 +131,11 @@ dsqlite's tables live in the application's database, created by `db.migrate(MIGR
 - **What is left under earlier versions is swept once per run.** A program still on an earlier version (in a sync
   at the change, or a dsqlite 0.2.0, which reads no schema) can write under keys that were deleted. A version's
   schema object records the versions it replaced (`replaces`), and the full `_check_schema()` (first sync of a run,
-  and `change_schema()`) deletes what it finds under those and under version 1 (`Sync._replaced()`). Not at every
+  and `change_schema()`) deletes what it finds under those and under version 1 (`Bucket.swept_versions()`). Not at every
   sync: it is three listings per version. awsimple has no delimiter listing, so the roots cannot be enumerated.
 - **A `SchemaMismatchError` is always raised as one of its subclasses** (`NewerSchemaError`,
   `UnpublishedSchemaError`, `DifferentSchemaError`, `LocalSchemaVersionError`), and schemas are compared by column
-  name, not by declaration order (`_columns()` in `_sync.py`).
+  name, not by declaration order (`same_columns()` in `_sql.py`).
 - **`Sync.snapshot()` pushes first**: a replica that starts from a snapshot takes its rows as synced, so each must
   be in the bucket as a change too.
 - **Rows found by the baseline get the least stamp** (`FOUND`, time 0 and counter 0), not the current time, so a
@@ -162,7 +174,9 @@ dsqlite's tables live in the application's database, created by `db.migrate(MIGR
 - **A tombstone is dropped only when every replica has applied it** (the owner, 2026-12-06: not by age alone, so
   G3 stays exact). Each replica writes an ack (`<root>/acks/<replica>/<time>`, `Bucket.put_ack()`: its positions,
   its clock and its last local seq) after a sync that left nothing held and nothing unpushed, at most
-  `ACKS_PER_KEEP` times per `keep_changes_s`. `Sync._ack()` drops the tombstones of its history up to its own last
+  `ACKS_PER_KEEP` times per `keep_changes_s`. Its own position in an ack is the last change it has pushed that
+  is in an object (`Local.applied()`): an `unsent` change is in none, so no replica gets as far, and counting it
+  kept every replica from forgetting. `Sync._ack()` drops the tombstones of its history up to its own last
   ack (`Local.drop_tombstones()`) once the newest ack of every registered, not retired replica has all the
   positions of that ack, this replica has everything such a replica had pushed, and the tombstone is older than
   `keep_changes_s`. The history (`dsqlite_change`) keeps the delete.
@@ -183,26 +197,26 @@ dsqlite's tables live in the application's database, created by `db.migrate(MIGR
 - **One `S3Access` per thread** (an awsimple requirement); `Bucket.s3` is thread-local. `Bucket.usage()` (the public
   `Sync.usage`) adds up the request counts awsimple keeps in each of them (`S3Access.usage`). `Bucket.stored()` (the
   public `Sync.stored()`) lists the database's objects for their number and size.
-- Offline (`BotoCoreError`) is a normal state, and so is a refusal by AWS that passes (`_is_transient()`: throttling,
+- Offline (`BotoCoreError`) is a normal state, and so is a refusal by AWS that passes (`is_transient()` in `_aws.py`: throttling,
   5xx, expired credentials): the background thread warns and retries, also while starting the notifications.
   Anything else ends the thread and is kept for `Sync.failure` and `Sync.raise_if_failed()`, also after `Sync.stop()`,
   which does not raise. A bucket that does not exist is a `BucketNotFoundError` (`Bucket._found()`), which does not pass.
 - **`Sync.check()` is only ever called by the application** (the owner, 2026-12-05), reads only, and reports what
   it finds as `CheckIssue`s instead of raising. `Local.check()` reads everything it needs in one read transaction
-  (`LocalCheck`) and `Sync._check_bucket()` compares the bucket with that under the sync lock, so writes and
+  (`LocalCheck`) and `BucketCheck` (`_check.py`) compares the bucket with that under the sync lock, so writes and
   syncs during a check are not mistaken for inconsistencies. The local conditions are `Table.check_sql()`.
 - The todo example's **Clear** is a schema change with the same schema: `Session.clear()` deletes the rows, starts
   over and calls `change_schema()` with the next version (kept in the local table `todo_list_version`);
   `Session.follow()` is what a computer does when its sync stops with `SchemaMismatchError`.
 - A push made before the notifications have started (the first of a run) is published once they have
-  (`_Worker._unpublished`).
-- **A replica proves that it is listening with a notification of its own** (`_Worker._hello()`, `_listening`).
+  (`Worker._unpublished`).
+- **A replica proves that it is listening with a notification of its own** (`Worker._hello()`, `_listening`).
   awsimple's `Sub` subscribes on its own thread and nothing says when it has, and SNS keeps nothing for a queue
   that is not subscribed yet. So the worker publishes `{"replica": own id}` (no `key`) from `_wait()`, with a
   doubling delay, until one comes back; that wakes it for one more sync with the trigger `"start"`. Peers ignore
   a notification without a `key`. Tests of notifications must not assume that a replica that has just started
   hears a push: wait for the row, which this makes arrive.
-- `_Worker._cycle()` calls the application's `on_sync` after its handlers for AWS being away, not inside them: an
+- `Worker._cycle()` calls the application's `on_sync` after its handlers for AWS being away, not inside them: an
   exception of the application's function must end the thread, not be taken for AWS's.
 
 ## Non-goals (from the brief)

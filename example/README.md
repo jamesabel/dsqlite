@@ -132,6 +132,7 @@ The application is the package `example/todo`:
 | `store.py` | `TodoStore`, the todo table: plain msqlite |
 | `preferences.py` | `TodoPreferences` and the default database file |
 | `session.py` | `Session`: the local database and its `dsqlite.Sync` |
+| `errors.py` | What a request to the bucket can raise, which the application reports and carries on from |
 | `bucket.py` | Creating the bucket when syncing found that it does not exist |
 | `logs.py` | Logging with Balsa |
 | `instance.py` | `SingleInstance`: one running instance per user of a computer |
@@ -140,7 +141,7 @@ The application is the package `example/todo`:
 | `status.py` | The sync status line: how the syncing is doing, in words |
 | `usage.py` | The AWS usage and storage as rows of numbers, sizes and estimated costs |
 | `sync_log.py` | `SyncLog`: the syncs that moved data, and the checks and clearings, kept in a local table |
-| `widgets.py` | What the user interface shares: a read-only table, a form dialog, and saving and restoring positions and column widths |
+| `widgets.py` | What the user interface shares: a read-only table, `TableTab` (a tab that is one, with a note), a form dialog, and saving and restoring positions and column widths |
 | `dialogs.py`, `usage_tab.py`, `log_tab.py`, `window.py` | The user interface |
 | `app.py`, `__main__.py` | The application and its system tray icon |
 

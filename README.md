@@ -20,6 +20,15 @@ No service runs anywhere: the bucket is the only thing the replicas share.
   and everything from before a schema change.
 - **History.** Every write of every row is kept in the local database, so an earlier state of a row can be restored.
 
+## Install
+
+```
+pip install dsqlite
+```
+
+or `uv add dsqlite`. It needs Python 3.12 or later, and installs [msqlite](https://github.com/jamesabel/msqlite) and
+[awsimple](https://github.com/jamesabel/awsimple) with it. AWS credentials come from the usual AWS configuration.
+
 ## Quick start
 
 ```python
@@ -65,12 +74,17 @@ last one applied and applies them: a change is written to its table only if its 
 current stamp, and is added to the history either way.
 
 ```
+<name>/schemas/<version>.json.gz                 the schema of the synced tables, one per version (see Schema changes)
 <name>/replicas/<replica id>.json.gz             one per replica, so peers can find each other
+<name>/replicas/<replica id>.retired.json.gz     a replica that was retired (see Deleted rows)
 <name>/changes/<replica id>/<first seq>.json.gz  one per push
 <name>/snapshots/<time>-<replica id>.json.gz     a snapshot: full state, for starting a replica from
 <name>/snapshot-parts/<time>-<replica id>/<number>.json.gz   the rows of that snapshot, in parts of about 8 MB
 <name>/acks/<replica id>/<time>.json.gz          what a replica has applied, for forgetting deletes (see below)
 ```
+
+Everything but the schemas is under `<name>/v<version>/` instead of `<name>/` for a schema version after the first.
+An object is gzipped JSON, written once and never changed.
 
 A snapshot is uploaded every
 `snapshot_every` change objects (default 1000, counted across runs of the application) or by `sync.snapshot()`,
@@ -104,6 +118,9 @@ for peer in sync.peers():  # every replica the bucket knows: its id, whether it 
 
 sync.retire(replica_id)  # the others no longer wait for it
 ```
+
+`retire()` raises `ValueError` for an id that has not synced the database, so a mistyped id does not pass for a
+retirement.
 
 A retired replica that does sync again raises `RetiredError`. To rejoin, its application calls `start_over(db)`
 and syncs as a new replica.
@@ -212,41 +229,8 @@ stored.objects, stored.size              # the number of objects, and their (com
 
 The [todo example](example/README.md) turns both into estimated costs.
 
-## Errors
+## Schema changes
 
-- Offline: `sync()` raises the botocore error; the background thread logs a warning and tries again next cycle.
-  It does the same when AWS refuses a request for a reason that passes: throttling, a server error, or credentials
-  that have expired (renew them and syncing carries on). Any other refusal, such as access denied, ends the thread.
-- `Sync.failure` returns whatever ended the background thread and `Sync.raise_if_failed()` raises it, also after
-  `Sync.stop()`, which does not raise. Leaving a `with sync:` block does raise it.
-- `BucketNotFoundError`: the bucket does not exist. dsqlite does not create it.
-- `ReplicaIdConflictError`: two databases share a replica id, because a database file was copied. Call
-  `sync.new_replica_id()` once on the copy, which then pulls everything again as a new replica.
-- `RetiredError`: this replica was retired with `sync.retire()`. It starts over to sync again.
-- A remote change that violates a constraint of the local database (a foreign key, a unique index, a check) does not
-  stop the syncing. Nothing of its object is applied; the object waits and is tried again at each sync, the replica
-  it is from is in `SyncResult.held`, and a warning is logged. If it only needed a row from another replica it is
-  applied in the same sync, after that one; otherwise it is applied once the application has changed the local data
-  so that it fits. Changes of other replicas, and local pushes, carry on meanwhile.
-
-## Limits
-
-- Each synced table needs a declared primary key, and REAL values cannot be primary key values.
-- Choose primary keys that two machines cannot produce independently for different things. dsqlite treats rows with
-  the same primary key as the same row, on every replica. With an auto-increment integer key, two machines that
-  each insert a row while out of sync both get, say, id 7 for unrelated rows; when they sync, the newer row
-  replaces the older one and one of the two inserts is lost. Use a key that is unique wherever it is created:
-  a version 7 UUID, from `dsqlite.uuid7()` (for example `str(uuid7())` in a TEXT column), which also starts with
-  the time, so new rows sit together in the index. A UUID key also keeps a row's history in one piece: history
-  follows the primary key, so if a value that can change (a file's path, say) is the key, a rename becomes a delete
-  of one row and the creation of another, and the history is split between them. Keep such values in an ordinary
-  indexed column instead.
-- Do not make that index `UNIQUE`. Two machines can each create a row with the same value (the same path) while
-  out of sync; with a unique index the second one fails to apply on arrival. The application decides what two such
-  rows mean, for example by keeping the newer one.
-- A natural key is right only where the same key always means the same row and never changes, such as the name
-  of a setting.
-- The whole row is replaced: two machines editing different columns of one row do not merge.
 - The synced tables have exactly one schema, on every replica, and the bucket holds it: the first replica to sync
   writes it there (the columns of each table with their types, NOT NULL, defaults and primary key, and the
   `CREATE TABLE` statement), and every other replica compares its own with it before it pushes or pulls anything.
@@ -280,6 +264,99 @@ The [todo example](example/README.md) turns both into estimated costs.
   they were deleted, and a program with dsqlite 0.2.0 does not look at the schema at all. Nothing reads what they
   write, and the first sync of each run of a replica of the current version deletes it. Update every program to a
   dsqlite that has the schema in the bucket before the first schema change.
+
+## Reference
+
+Everything is imported from `dsqlite`. The docstrings have the details.
+
+`Sync(db, bucket, name, tables, *, poll_s, ...)` makes no network request. Its arguments:
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `db` | | The application's `msqlite.Database` |
+| `bucket` | | An existing S3 bucket |
+| `name` | | The name of the database in the bucket, the same on every replica. Several databases can share a bucket |
+| `tables` | | The tables to sync. Each needs a declared primary key |
+| `poll_s` | required | Seconds between background looks for the other replicas' changes when no notification arrives. Can be assigned while syncing |
+| `schema_version` | `1` | The application's version of the schema of the synced tables (see Schema changes) |
+| `notifications` | `True` | Announce each push to the other replicas, and listen for theirs (SNS, SQS and DynamoDB) |
+| `local_poll_s` | `1.0` | Seconds between background looks for local changes to push |
+| `snapshot_every` | `1000` | Upload a snapshot after about this many change objects; `0` for never |
+| `keep_changes_s` | 30 days | How long change objects stay in the bucket at least, and deleted rows are remembered; `None` for ever. The same on every replica |
+| `on_sync` | `None` | A function called with a `SyncEvent` after each background sync that reached the bucket |
+| `profile_name`, `aws_access_key_id`, `aws_secret_access_key`, `region_name` | `None` | AWS credentials and region, instead of the default configuration |
+
+What a `Sync` does:
+
+| | |
+|---|---|
+| `sync()` | Push and pull once. Returns a `SyncResult` (`pushed`, `applied`, `superseded`, `held`) |
+| `start()`, `stop()`, `with sync:` | Sync in the background, and stop |
+| `wake()` | Ask the background thread to sync now |
+| `status` | A `SyncStatus`: how the background syncing is doing |
+| `failure`, `raise_if_failed()` | The exception that ended the background thread, if one did |
+| `poll_s` | The poll interval, which can be assigned |
+| `replica` | This database's replica id |
+| `history(table, pk, full=False)` | Every recorded write of a row, as `Change`s, oldest first |
+| `restore(table, pk, stamp)` | Write an earlier state of a row back, as a new write |
+| `snapshot()` | Upload a snapshot now. Returns its key |
+| `check(bucket=True)` | Compare the local database and the bucket. Returns a `CheckResult` |
+| `peers()`, `retire(replica)` | The replicas that the bucket knows (`Peer`), and retiring one that will not sync again |
+| `usage`, `stored()` | What this `Sync` has used of S3 (`Usage`), and what the database holds in the bucket (`Stored`) |
+| `global_schema()`, `change_schema()` | The schema that the bucket has (`GlobalSchema`), and making this one's the schema of the database |
+| `new_replica_id()` | A new replica id, for a database file that was copied |
+
+Besides `Sync` there are two functions: `start_over(db)` removes everything dsqlite keeps in a database, so that
+it syncs as a new replica, and `uuid7()` makes a primary key that is unique wherever it is made.
+
+A `Change` is one write of one row: `table`, `pk` (the primary key values), `op` (`"put"` or `"delete"`), `row`
+(the column values, `None` for a delete), `stamp` and `origin` (`"local"` or `"remote"`). A `Stamp` is `wall_ms`,
+`counter` and `replica`; stamps compare in that order, and the greatest stamp of a row wins.
+
+Every exception of dsqlite's own is a `DSQLiteError`: `TableError`, `SchemaMismatchError` (always as
+`NewerSchemaError`, `UnpublishedSchemaError`, `DifferentSchemaError` or `LocalSchemaVersionError`),
+`TargetChangedError`, `RetiredError`, `ReplicaIdConflictError`, `BucketNotFoundError`, `HistoryError` and
+`FormatError` (an object written by a newer dsqlite). An argument that can not be (a `poll_s` of 0, say) is a
+`ValueError`. Errors of AWS itself are botocore's.
+
+## Errors
+
+- Offline: `sync()` raises the botocore error; the background thread logs a warning and tries again next cycle.
+  It does the same when AWS refuses a request for a reason that passes: throttling, a server error, or credentials
+  that have expired (renew them and syncing carries on). Any other refusal, such as access denied, ends the thread.
+- `Sync.failure` returns whatever ended the background thread and `Sync.raise_if_failed()` raises it, also after
+  `Sync.stop()`, which does not raise. Leaving a `with sync:` block does raise it.
+- `BucketNotFoundError`: the bucket does not exist. dsqlite does not create it.
+- `FormatError`: the bucket has objects of a newer dsqlite than this one. Update it: every computer runs a
+  version that knows the newest format in the bucket.
+- `ReplicaIdConflictError`: two databases share a replica id, because a database file was copied. Call
+  `sync.new_replica_id()` once on the copy, which then pulls everything again as a new replica.
+- `RetiredError`: this replica was retired with `sync.retire()`. It starts over to sync again.
+- A remote change that violates a constraint of the local database (a foreign key, a unique index, a check) does not
+  stop the syncing. Nothing of its object is applied; the object waits and is tried again at each sync, the replica
+  it is from is in `SyncResult.held`, and a warning is logged. If it only needed a row from another replica it is
+  applied in the same sync, after that one; otherwise it is applied once the application has changed the local data
+  so that it fits. Changes of other replicas, and local pushes, carry on meanwhile.
+
+## Limits
+
+- Each synced table needs a declared primary key, and REAL values cannot be primary key values.
+- Choose primary keys that two machines cannot produce independently for different things. dsqlite treats rows with
+  the same primary key as the same row, on every replica. With an auto-increment integer key, two machines that
+  each insert a row while out of sync both get, say, id 7 for unrelated rows; when they sync, the newer row
+  replaces the older one and one of the two inserts is lost. Use a key that is unique wherever it is created:
+  a version 7 UUID, from `dsqlite.uuid7()` (for example `str(uuid7())` in a TEXT column), which also starts with
+  the time, so new rows sit together in the index. A UUID key also keeps a row's history in one piece: history
+  follows the primary key, so if a value that can change (a file's path, say) is the key, a rename becomes a delete
+  of one row and the creation of another, and the history is split between them. Keep such values in an ordinary
+  indexed column instead.
+- Do not make that index `UNIQUE`. Two machines can each create a row with the same value (the same path) while
+  out of sync; with a unique index the second one fails to apply on arrival. The application decides what two such
+  rows mean, for example by keeping the newer one.
+- A natural key is right only where the same key always means the same row and never changes, such as the name
+  of a setting.
+- The whole row is replaced: two machines editing different columns of one row do not merge.
+- The synced tables have one schema, on every replica, and changing it starts everything over (see Schema changes).
 - A local database syncs with one bucket and `name`. Creating a `Sync` on it for another raises
   `TargetChangedError`; `start_over(db)` is how it is moved.
 - Constraints other than the primary key are local. There are no transactions or constraints across machines.
@@ -298,15 +375,37 @@ The [todo example](example/README.md) turns both into estimated costs.
 ## Development
 
 ```
-uv sync
-uv run pytest
+uv sync --group example            # with what the todo example needs, whose tests are part of the suite
+uv run pytest                      # everything, with a stress test of a minute and a half
+uv run pytest -m "not stress"      # without it
 uv run pytest test_dsqlite/test_sync.py::test_a_write_reaches_the_other_replica
 uv run ruff check src test_dsqlite example
 uv run ruff format src test_dsqlite example
 uv run mypy
+uv build
 ```
 
 Tests run against [moto](https://github.com/getmoto/moto), so they need no AWS account. Set
-`AWSIMPLE_USE_MOTO_MOCK=0` to run them against real AWS.
+`AWSIMPLE_USE_MOTO_MOCK=0` to run them against real AWS. The stress test (random writes, syncs, restarts, crashes
+and clearings on several replicas, with a database of megabytes whose snapshots are in several parts, checked
+against what must come out) prints a seed; `DSQLITE_STRESS_SEED` repeats
+a run, and `DSQLITE_STRESS_S` is how many seconds each of its two tests runs.
+
+The code is in `src/dsqlite/`, a module per concern:
+
+| Module | What is in it |
+|---|---|
+| `_types.py` | The values and exceptions an application sees, and row keys |
+| `_sql.py` | The SQL text: dsqlite's own tables, and the change-capture triggers of a synced table |
+| `_local.py` | `Local`: everything in the local database, with no network |
+| `_aws.py` | What a refusal by AWS means |
+| `_bucket.py` | `Bucket`: the objects in the bucket, their layout and format. Every S3 request is made here |
+| `_check.py` | The comparison of the bucket with the local database, for `Sync.check()` |
+| `_worker.py` | The background thread of a `Sync`, and its notifications |
+| `_sync.py` | `Sync`: pushing, pulling, snapshots, acks and the schema |
+| `_uuid.py` | `uuid7()` |
+
+[CLAUDE.md](CLAUDE.md) has the invariants that the code keeps, [dsqlite.md](dsqlite.md) is the design brief, and
+[CHANGELOG.md](CHANGELOG.md) says what changed in each version.
 
 MIT License.

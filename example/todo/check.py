@@ -3,12 +3,10 @@
 import logging
 import threading
 
-from awsimple import AWSimpleException
-from botocore.exceptions import BotoCoreError, ClientError
-
-from dsqlite import CheckResult, DSQLiteError, Sync
+from dsqlite import CheckResult, Sync
 
 from .constants import APPLICATION_NAME
+from .errors import BUCKET_ERRORS
 
 log = logging.getLogger(APPLICATION_NAME)
 
@@ -31,7 +29,7 @@ class DatabaseCheck(threading.Thread):
         """Check, and keep what was found."""
         try:
             self.result = self._sync.check()
-        except (BotoCoreError, ClientError, AWSimpleException, DSQLiteError) as e:
+        except BUCKET_ERRORS as e:
             log.info(f"the bucket was not checked: {e!r}")
             self.problem = e
             self.result = self._sync.check(bucket=False)  # no request is made

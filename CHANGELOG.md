@@ -21,6 +21,9 @@
   from `dsqlite` as before.
 - The stress test syncs a large database: rows of 1 to 2 MiB, so that snapshots are in several parts and a new
   replica starts from one. The tests share more helpers.
+- The stress test that has the replicas write and sync at once runs each in a process of its own (8, or
+  `DSQLITE_STRESS_PROCESSES`) instead of a thread, and `DSQLITE_STRESS_STATUS=1` shows a status line while the
+  stress test runs.
 
 ## 0.4.0 (2026-12-06)
 

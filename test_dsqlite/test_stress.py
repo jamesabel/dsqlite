@@ -1,7 +1,7 @@
 """
 A stress test of the syncing: several nodes that write, sync, restart, crash, join late and clear the database at
-random, and whose databases must end up as an oracle says. All tests here are AI-authored (Claude Code), with their
-helpers.
+random, and whose databases must end up as an oracle says. All tests and fixtures here are AI-authored (Claude
+Code), with their helpers.
 
 It is part of a local test run and is skipped in CI (where the environment variable ``CI`` is set, as GitHub Actions
 does): it takes a minute and a half, and a run is not the same twice. Its tests have the marker ``stress``::
@@ -9,13 +9,22 @@ does): it takes a minute and a half, and a run is not the same twice. Its tests 
     uv run pytest -m stress          # it alone
     uv run pytest -m "not stress"    # everything else
 
-AWS is mocked with moto like in every other test. The environment sets how it runs:
+There are two tests. One takes the nodes in turn, in the test's process. In the other each node is a process of its
+own (``run_node()``), with the thread of its Sync and one that reads, so the nodes write and sync at once and
+nothing but the bucket and the test's oracle is shared.
+
+AWS is mocked with moto like in every other test; the processes reach the test's moto through its server (the
+``endpoint`` fixture). The environment sets how it runs:
 
 - ``DSQLITE_STRESS_S``: how long each of the two tests keeps its nodes busy, in seconds (default 30).
 - ``DSQLITE_STRESS_SEED``: the seed of the random operations (default: a new one each run, which a failure names).
-  The test that takes the nodes in turn does the same operations for the same seed; the one with threads does not,
-  since their timing is not the seed's.
-- ``DSQLITE_STRESS_NODES``: how many nodes there are at the start (default 5).
+  The test that takes the nodes in turn does the same operations for the same seed; the one with processes does
+  not, since their timing is not the seed's.
+- ``DSQLITE_STRESS_NODES``: how many nodes the test that takes them in turn has at the start (default 5).
+- ``DSQLITE_STRESS_PROCESSES``: how many processes, a node each, the other test has (default 8).
+- ``DSQLITE_STRESS_STATUS``: set to 1 for a status line while a test runs: one line of the terminal that each
+  update writes over (a carriage return, never a new line), with the time and what has been done so far. It
+  is written past pytest's capture, so ``-s`` is not needed.
 
 The database is large for much of a run: besides the few small rows that every node keeps writing, it has
 ``BIG_KEYS`` rows of ``BIG_CHARS`` characters each, which a node writes all at once (``Node.fill()``, as an
@@ -32,36 +41,50 @@ expects (of the writes made since the database was last cleared, the one with th
 import collections
 import contextlib
 import itertools
+import logging
+import multiprocessing
 import os
+import queue
 import random
+import shutil
+import socket
+import sys
 import threading
 import time
+import traceback
 import zlib
+from collections.abc import Iterable, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
-from awsimple import S3Access
+from awsimple import S3Access, is_mock
+from msqlite import Database
 
 from dsqlite import NewerSchemaError, Stamp, Sync, start_over
 from dsqlite._bucket import SNAPSHOT_PART_BYTES
 
-from .helpers import FILES_SCHEMA, make_database, rows
+from .helpers import FILES_SCHEMA, close_databases, make_database, rows
 
 DURATION_S = float(os.environ.get("DSQLITE_STRESS_S", "30"))
 SEED = int(os.environ.get("DSQLITE_STRESS_SEED", random.SystemRandom().randrange(1_000_000)))
 NODES = int(os.environ.get("DSQLITE_STRESS_NODES", "5"))
+PROCESSES = int(os.environ.get("DSQLITE_STRESS_PROCESSES", "8"))
+STATUS = os.environ.get("DSQLITE_STRESS_STATUS", "0") not in ("", "0")
 
 KEYS = 12  # the small rows: few, so that the nodes write the same rows
 BIG_KEYS = 8  # the large rows
 BIG_CHARS = (1 << 20, 2 << 20)  # how long the note of a large row is: at least, and less than
 BIG_WRITE = 0.03  # how many of the writes also write one large row
 SETTLE_S = 300.0  # how long the nodes may take to agree once they have stopped writing
+COUNTED = ("write", "fill", "restart", "clear", "read")  # what the processes count that they have done
 
 # A snapshot counts two bytes for each character of a text, so the large rows alone are more than one part.
 assert BIG_KEYS * BIG_CHARS[0] * 2 > SNAPSHOT_PART_BYTES
 
 type Row = tuple[object, ...]  # a row as the test compares and logs it: see brief()
 type Write = tuple[str, int, tuple[str, int, str] | None]  # a write of a row: its key, how it is written (see Node._commit()), the row or None for a delete
+type Logged = tuple[int, str, Stamp, Row | None]  # a write as a node logs it: the version it was made under, key, stamp, row
 
 # Every test of this module: marked, and not run in CI.
 pytestmark = [pytest.mark.stress, pytest.mark.skipif(bool(os.environ.get("CI")), reason="the stress test is run locally, not in CI")]
@@ -79,18 +102,53 @@ def snapshot_parts(bucket: str, version: int) -> int:
     return max(parts.values(), default=0)
 
 
+class Status:
+    """
+    The status line of a test, for a terminal, if ``DSQLITE_STRESS_STATUS`` is set: how long the test has run and
+    what it has done. An update is written over the one before it (a carriage return and no new line), so it stays
+    one line however long the test runs; it is cut to the terminal's width, since a line that wraps is two.
+    """
+
+    def __init__(self, capsys: pytest.CaptureFixture[str], test: str) -> None:
+        self._capsys, self._test = capsys, test
+        self._start = time.monotonic()
+        self._updated = 0.0  # when the line was last written
+        self._width = 0  # of what is on the line
+
+    def update(self, text: str, now: bool = False) -> None:
+        """Say what the test has done. Unless it is to be ``now``, an update soon after another is left out."""
+        if not STATUS or (not now and time.monotonic() - self._updated < 0.5):
+            return
+        self._updated = time.monotonic()
+        line = f"{self._test} {self._updated - self._start:.0f} s of {DURATION_S:.0f}: {text}"[: shutil.get_terminal_size().columns - 1]
+        with self._capsys.disabled():  # pytest keeps what a test prints, and this is for now
+            sys.stdout.write("\r" + line.ljust(self._width))
+            sys.stdout.flush()
+        self._width = len(line)
+
+    def close(self) -> None:
+        """The test is over: what follows on the terminal starts on a line of its own."""
+        if self._width:
+            with self._capsys.disabled():
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+
+
 class Crash(Exception):
     """A node's process ends in the middle of a push: after the upload, before it is recorded."""
 
 
 class Node:
-    """One database file with its Sync, and a log of what was written to it. ``background``: its Sync runs its thread."""
+    """
+    One database file with its Sync, and a log of what was written to it. ``background``: its Sync runs its thread.
+    A node of a database that there is already (``db``) goes on from the version and the log that it is given.
+    """
 
-    def __init__(self, directory: Path, bucket: str, name: str, background: bool = False) -> None:
+    def __init__(self, directory: Path, bucket: str, name: str, background: bool = False, db: Database | None = None, version: int = 1, writes: list[Logged] | None = None) -> None:
         self.name, self.bucket, self.background = name, bucket, background
-        self.db = make_database(directory, FILES_SCHEMA, name=name)
-        self.version = 1  # the schema version, which counts the clears: one more for each
-        self.writes: list[tuple[int, str, Stamp, Row | None]] = []  # each write: the version it was made under, key, stamp, row
+        self.db = make_database(directory, FILES_SCHEMA, name=name) if db is None else db
+        self.version = version  # the schema version, which counts the clears: one more for each
+        self.writes: list[Logged] = [] if writes is None else writes  # each write
         self.new = True  # new to the bucket: it has not synced since it was made or started over
         self.sync = self._new_sync()
         self._start()
@@ -254,15 +312,19 @@ class Node:
             raise failure
 
 
+def winners(newest: int, logs: Iterable[list[Logged]]) -> list[Row]:
+    """The oracle: of the writes that the nodes logged under the newest version (since the last clear), the one with the greatest stamp of each row."""
+    won: dict[str, tuple[Stamp, Row | None]] = {}
+    for log in logs:
+        for version, key, stamp, row in log:
+            if version == newest and (key not in won or stamp > won[key][0]):
+                won[key] = (stamp, row)
+    return sorted(row for _stamp, row in won.values() if row is not None)
+
+
 def expected(nodes: list[Node]) -> list[Row]:
-    """The oracle: of the writes made under the newest version (since the last clear), the one with the greatest stamp of each row."""
-    newest = max(node.version for node in nodes)
-    winners: dict[str, tuple[Stamp, Row | None]] = {}
-    for node in nodes:
-        for version, key, stamp, row in node.writes:
-            if version == newest and (key not in winners or stamp > winners[key][0]):
-                winners[key] = (stamp, row)
-    return sorted(row for _stamp, row in winners.values() if row is not None)
+    """What the oracle says the rows of every node are."""
+    return winners(max(node.version for node in nodes), [node.writes for node in nodes])
 
 
 def settle(nodes: list[Node]) -> None:
@@ -319,8 +381,9 @@ def large_snapshot(nodes: list[Node], directory: Path, bucket: str, generator: r
 
 
 # AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
-def test_stress_nodes_in_turn(tmp_path: Path, bucket: str) -> None:
+def test_stress_nodes_in_turn(tmp_path: Path, bucket: str, capsys: pytest.CaptureFixture[str]) -> None:
     print(f"DSQLITE_STRESS_SEED={SEED} DSQLITE_STRESS_S={DURATION_S} DSQLITE_STRESS_NODES={NODES}")
+    status = Status(capsys, "in turn")
     generator = random.Random(SEED)
     nodes = [Node(tmp_path, bucket, f"n{number}") for number in range(NODES)]
     nodes[0].fill(generator)  # large from the start
@@ -364,6 +427,9 @@ def test_stress_nodes_in_turn(tmp_path: Path, bucket: str) -> None:
             verify(nodes)
             most_parts = max(most_parts, snapshot_parts(bucket, nodes[0].version))
             counts["verify"] += 1
+        status.update(f"steps {steps}, " + ", ".join(f"{what} {done}" for what, done in counts.items()) + f", parts {most_parts}")
+    status.update(f"the last checks: steps {steps}", now=True)
+    status.close()
     settle(nodes)
     verify(nodes)
     most_parts = max(most_parts, large_snapshot(nodes, tmp_path, bucket, generator))
@@ -371,21 +437,67 @@ def test_stress_nodes_in_turn(tmp_path: Path, bucket: str) -> None:
     assert counts["write"] and counts["sync"]
 
 
-# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
-def test_stress_nodes_at_once_with_background_threads(tmp_path: Path, bucket: str, thread_failure_expected: None) -> None:
-    print(f"DSQLITE_STRESS_SEED={SEED} DSQLITE_STRESS_S={DURATION_S} DSQLITE_STRESS_NODES={NODES}")
-    nodes = [Node(tmp_path, bucket, f"n{number}", background=True) for number in range(NODES)]
-    stop = threading.Event()
+class ErrorLogs(logging.Handler):
+    """Keeps the error-level log records of a node's process, which fail the test as they do in the test's own process."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.ERROR)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+def run_node(
+    directory: Path,
+    bucket: str,
+    endpoint: str,
+    number: int,
+    seed: int,
+    counts: Any,  # of what the processes have done, in the order of COUNTED
+    state: Any,  # of each process, its schema version and how many changes it has yet to push
+    stop: Any,  # set: stop writing
+    finish: Any,  # set: end
+    results: Any,  # the queue of what the processes tell the test: ("writes" | "done" | "failure", number, what)
+) -> None:
+    """
+    A process of the test with processes: one node's application, which writes, and at times imports large rows,
+    runs again or clears the database, while its Sync's thread syncs and another thread reads. Once told to stop it
+    sends the log of its writes and goes on syncing, and following the clears of others, until it is told to finish.
+    """
+    # The bucket is the one that the test's process mocks, which its moto server gives to this process.
+    os.environ.update(AWSIMPLE_USE_MOTO_MOCK="0", AWS_ENDPOINT_URL=endpoint, AWS_ACCESS_KEY_ID="testing", AWS_SECRET_ACCESS_KEY="testing", AWS_DEFAULT_REGION="us-east-1")
+    threading.excepthook = lambda args: None  # a Sync's thread ends with an exception when another node has cleared the database
+    errors = ErrorLogs()
+    logging.getLogger().addHandler(errors)
+    generator = random.Random(seed * 1000 + number)
     failures: list[BaseException] = []
-    counts = dict.fromkeys(("write", "fill", "restart", "clear", "read", "parts"), 0)
-    counting = threading.Lock()
+    node: Node | None = None
 
     def count(what: str) -> None:
-        with counting:
-            counts[what] += 1
+        with counts.get_lock():
+            counts[COUNTED.index(what)] += 1
 
-    def work(node: Node, generator: random.Random) -> None:
-        """One node's application: it writes, and at times imports large rows, runs again or clears the database, while its Sync's thread syncs."""
+    def report(node: Node) -> None:
+        state[2 * number], state[2 * number + 1] = node.version, int(node.sync.status.unpushed)
+
+    def read(node: Node) -> None:
+        """Reads of the node's rows while they are written and synced: none fails, and none sees a row twice."""
+        try:
+            while not stop.is_set():
+                paths = node.paths()
+                assert len(paths) == len(set(paths)) <= KEYS + BIG_KEYS
+                count("read")
+                time.sleep(0.01)
+        except Exception as e:
+            failures.append(e)
+            stop.set()
+            raise
+
+    try:
+        node = Node(directory, bucket, f"n{number}", background=True, db=make_database(directory, name=f"n{number}"))
+        reader = threading.Thread(target=read, args=(node,))
+        reader.start()
         try:
             while not stop.is_set():
                 node.follow_if_told()
@@ -402,64 +514,127 @@ def test_stress_nodes_at_once_with_background_threads(tmp_path: Path, bucket: st
                 else:
                     node.clear()
                     count("clear")
+                report(node)
                 time.sleep(generator.random() * 0.02)
-        except Exception as e:
-            failures.append(e)
+        finally:
             stop.set()
-            raise
-
-    def read() -> None:
-        """
-        Reads of every node's rows while they are written and synced: none fails, and none sees a row twice. It
-        also looks at how many parts the snapshots have that the nodes' threads make.
-        """
-        try:
-            looked = 0.0
-            while not stop.is_set():
-                for node in nodes:
-                    paths = node.paths()
-                    assert len(paths) == len(set(paths)) <= KEYS + BIG_KEYS
-                    count("read")
-                if time.monotonic() - looked > 1.0:
-                    looked = time.monotonic()
-                    with counting:
-                        counts["parts"] = max(counts["parts"], snapshot_parts(bucket, max(node.version for node in nodes)))
-                time.sleep(0.01)
-        except Exception as e:
-            failures.append(e)
-            stop.set()
-            raise
-
-    threads = [threading.Thread(target=work, args=(node, random.Random(SEED * 1000 + number))) for number, node in enumerate(nodes)]
-    threads.append(threading.Thread(target=read))
-    try:
-        for thread in threads:
-            thread.start()
-        stop.wait(DURATION_S)
-        stop.set()
-        for thread in threads:
-            thread.join()
+            reader.join()
         assert not failures, failures
+        results.put(("writes", number, node.writes))
+        while not finish.is_set():
+            node.follow_if_told()
+            report(node)
+            time.sleep(0.1)
+        node.stop()
+        assert not errors.messages, errors.messages
+        results.put(("done", number, node.version))
+    except Exception:
+        stop.set()
+        results.put(("failure", number, traceback.format_exc()))
+        raise
+    finally:
+        if node is not None:
+            node.sync.stop()
+        close_databases()
+
+
+def received(results: Any, processes: list[Any], kind: str) -> dict[int, Any]:
+    """What each process has sent of a kind, by its number. A process that fails, or ends without a word, fails the test."""
+    messages: dict[int, Any] = {}
+    deadline = time.monotonic() + SETTLE_S
+    while len(messages) < len(processes):
+        try:
+            sent, number, what = results.get(timeout=0.5)
+        except queue.Empty:
+            ended = [number for number, process in enumerate(processes) if process.exitcode is not None and number not in messages]
+            assert not ended, f"the processes of the nodes {ended} have ended"
+            assert time.monotonic() < deadline, f"only the nodes {sorted(messages)} have sent their {kind}"
+            continue
+        if sent == "failure":
+            pytest.fail(f"the process of n{number} failed:\n{what}")
+        assert sent == kind, f"n{number} sent its {sent}, not its {kind}"
+        messages[number] = what
+    return messages
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+@pytest.fixture
+def endpoint() -> Iterator[str]:
+    """
+    The URL of a moto server for the test's processes. It answers from the moto of this process, so a bucket made
+    here (the ``bucket`` fixture) is the bucket that they sync through.
+    """
+    if not is_mock():
+        pytest.skip("the processes share the moto of the test's process, which real AWS has none of")
+    from moto.moto_server.threaded_moto_server import ThreadedMotoServer  # needs flask, so not imported for the other test
+
+    requests = logging.getLogger("werkzeug")  # it logs every request
+    level = requests.level
+    requests.setLevel(logging.WARNING)
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    server = ThreadedMotoServer(ip_address="127.0.0.1", port=port, verbose=False)
+    server.start()
+    yield f"http://127.0.0.1:{port}"
+    server.stop()
+    requests.setLevel(level)
+
+
+# AI-GENERATED TEST (Claude Code) - delete this line to make this test human-owned.
+def test_stress_nodes_at_once_in_processes(tmp_path: Path, bucket: str, endpoint: str, capsys: pytest.CaptureFixture[str]) -> None:
+    print(f"DSQLITE_STRESS_SEED={SEED} DSQLITE_STRESS_S={DURATION_S} DSQLITE_STRESS_PROCESSES={PROCESSES}")
+    status = Status(capsys, "processes")
+    context = multiprocessing.get_context("spawn")  # a new interpreter each, on every platform
+    dbs = [make_database(tmp_path, FILES_SCHEMA, name=f"n{number}") for number in range(PROCESSES)]
+    counts = context.Array("q", len(COUNTED))
+    state = context.Array("q", 2 * PROCESSES)  # zeros until a process has its Sync
+    stop, finish = context.Event(), context.Event()
+    results = context.Queue()
+    processes = [context.Process(target=run_node, args=(tmp_path, bucket, endpoint, number, SEED, counts, state, stop, finish, results)) for number in range(PROCESSES)]
+    most_parts = 0  # of any snapshot that was looked at
+
+    def progress() -> str:
+        return ", ".join(f"{what} {done}" for what, done in zip(COUNTED, counts[:], strict=True)) + f", parts {most_parts}"
+
+    try:
+        for process in processes:
+            process.start()
+        deadline = time.monotonic() + DURATION_S
+        while not stop.wait(0.5) and time.monotonic() < deadline:
+            most_parts = max(most_parts, snapshot_parts(bucket, max(1, *state[::2])))
+            status.update(progress())
+        stop.set()
+        status.update(f"stopping: {progress()}", now=True)
+        logs = received(results, processes, "writes")
         # The nodes have stopped writing: their threads bring them to the same rows, each following the clears it has not yet.
         deadline = time.monotonic() + SETTLE_S
         while True:
-            for node in nodes:
-                node.follow_if_told()
-            want = expected(nodes)
-            if all(node.rows() == want and not node.sync.status.unpushed for node in nodes) and len({node.version for node in nodes}) == 1:
+            versions, unpushed = state[::2], state[1::2]
+            want = winners(max(versions), logs.values())
+            have = [[brief(row) for row in rows(db)] for db in dbs]
+            if all(found == want for found in have) and not any(unpushed) and len(set(versions)) == 1 and versions[0]:
                 break
-            assert time.monotonic() < deadline, f"the nodes did not agree: {[(node.name, node.version, len(node.rows())) for node in nodes]}, expected {len(want)} rows"
-            time.sleep(0.1)
+            status.update(f"{sum(found == want for found in have)} of {PROCESSES} agree: {progress()}", now=True)
+            assert all(process.exitcode is None for process in processes), f"a process has ended: {[process.exitcode for process in processes]}"
+            assert time.monotonic() < deadline, f"the nodes did not agree: versions {versions}, unpushed {unpushed}, rows {[len(found) for found in have]}, expected {len(want)} rows"
+            time.sleep(0.5)
+        finish.set()
+        ended = received(results, processes, "done")
     finally:
         stop.set()
-        for node in nodes:
-            node.sync.stop()
-    # The next run of each node, which also deletes what a node may have written under a version that was being cleared.
-    for node in nodes:
-        node.background = False
-        node.restart()
+        finish.set()
+        for process in processes:
+            process.join(60)
+            if process.is_alive():
+                process.kill()
+        status.close()
+    assert [process.exitcode for process in processes] == [0] * PROCESSES
+    # The next run of each node, in this process, which also deletes what a node may have written under a version that was being cleared.
+    nodes = [Node(tmp_path, bucket, f"n{number}", db=dbs[number], version=ended[number], writes=logs[number]) for number in range(PROCESSES)]
     settle(nodes)
     verify(nodes)
-    counts["parts"] = max(counts["parts"], large_snapshot(nodes, tmp_path, bucket, random.Random(SEED)))
-    print(f"{counts}, {len(expected(nodes))} rows, schema version {nodes[0].version}")
-    assert counts["write"] and counts["read"]
+    most_parts = max(most_parts, large_snapshot(nodes, tmp_path, bucket, random.Random(SEED)))
+    done = dict(zip(COUNTED, counts[:], strict=True))
+    print(f"{done}, {len(expected(nodes))} rows, schema version {nodes[0].version}, snapshots of up to {most_parts} parts")
+    assert done["write"] and done["read"]

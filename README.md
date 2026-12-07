@@ -389,7 +389,10 @@ Tests run against [moto](https://github.com/getmoto/moto), so they need no AWS a
 `AWSIMPLE_USE_MOTO_MOCK=0` to run them against real AWS. The stress test (random writes, syncs, restarts, crashes
 and clearings on several replicas, with a database of megabytes whose snapshots are in several parts, checked
 against what must come out) prints a seed; `DSQLITE_STRESS_SEED` repeats
-a run, and `DSQLITE_STRESS_S` is how many seconds each of its two tests runs.
+a run, and `DSQLITE_STRESS_S` is how many seconds each of its two tests runs. One of the two has every replica in a
+process of its own, 8 of them unless `DSQLITE_STRESS_PROCESSES` says otherwise (they share one moto, so that test
+is skipped against real AWS). With `DSQLITE_STRESS_STATUS=1` a status line shows the time and
+what has been done so far, written over itself rather than line after line.
 
 The code is in `src/dsqlite/`, a module per concern:
 

@@ -38,10 +38,15 @@ uv run --group example python -m example.todo   # the PySide6 todo list example,
   `read_object()`, `fail_requests()`, `calls()`, `copy_of()`): look there before repeating a sequence in a test.
 - The stress test (`test_dsqlite/test_stress.py`, marker `stress`) is part of a local `uv run pytest` and is
   skipped in CI (the owner, 2026-12-06), by the environment variable `CI` that GitHub Actions sets: nodes that write, sync, restart, crash in a push, join late and clear the database at random, in turn
-  and at once with background threads, checked against an oracle and `Sync.check()`. `DSQLITE_STRESS_S` is the
+  and at once, checked against an oracle and `Sync.check()`. At once is a process per node (`run_node()`, the
+  owner, 2026-12-06), each with its Sync's thread and a reading thread; they reach the test's moto through its
+  server (the `endpoint` fixture, which is why `flask` and `flask-cors` are test dependencies), and the test's
+  process has the oracle. `DSQLITE_STRESS_S` is the
   seconds each of its two tests runs (default 30), `DSQLITE_STRESS_SEED` repeats a run's operations (a run prints
-  its seed), `DSQLITE_STRESS_NODES` the number of nodes (default 5). Run it after a change to the syncing. The nodes taken in
-  turn have `keep_changes_s=0`, so every snapshot deletes change objects; those with threads must not (see below).
+  its seed), `DSQLITE_STRESS_NODES` the number of nodes taken in turn (default 5), `DSQLITE_STRESS_PROCESSES` the
+  number of processes (default 8), and `DSQLITE_STRESS_STATUS=1` shows a status line (`Status`: one line, written
+  over with a carriage return). Run it after a change to the syncing. The nodes taken in
+  turn have `keep_changes_s=0`, so every snapshot deletes change objects; those in processes must not (see below).
   With 0, what a node wrote before its first sync counts as written at that sync (`Node._written_again()`). A
   failure prints every node's history of the rows that differ. The database is large for much of a run: `BIG_KEYS`
   rows of `BIG_CHARS` characters (1 to 2 MiB) that a node writes at once (`Node.fill()`) and singly, so snapshots
